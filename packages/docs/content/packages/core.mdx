@@ -11,30 +11,30 @@ import { Accordion, Accordions } from 'fumadocs-ui/components/accordion';
 ```ts
 import * as z from "zod/v4/core";
 
-// 所有 Zod schema 的基类
+// the base class for all Zod schemas
 z.$ZodType;
 
-// 实现常用解析器的 $ZodType 子类
+// subclasses of $ZodType that implement common parsers
 z.$ZodString
 z.$ZodObject
 z.$ZodArray
 // ...
 
-// 所有 Zod 校验的基类
+// the base class for all Zod checks
 z.$ZodCheck;
 
-// 实现常用校验的 $ZodCheck 子类
+// subclasses of $ZodCheck that implement common checks
 z.$ZodCheckMinLength
 z.$ZodCheckMaxLength
 
-// 所有 Zod 错误的基类
+// the base class for all Zod errors
 z.$ZodError;
 
-// Issue 格式（仅类型）
+// issue formats (types only)
 {} as z.$ZodIssue;
 
-// 工具函数
-z.util.isValidJWT(...);
+// utils
+z.isValidJWT(...);
 ```
 
 ## Schemas（模式）
@@ -247,11 +247,11 @@ await z.safeParseAsync(schema, "hello");
 每个 Zod schema 包含一个 *checks* 数组。这些用于在解析后执行细化（有时是变异），*不影响*推断类型。
 
 ```ts
-const schema = z.string().check(z.email()).check(z.min(5));
+const schema = z.string().check(z.email()).check(z.minLength(5));
 // => $ZodString
 
 schema._zod.def.checks;
-// => [$ZodCheckEmail, $ZodCheckMinLength]
+// => [$ZodEmail, $ZodCheckMinLength]
 ```
 
 所有 Zod 校验的基类是 `$ZodCheck`，接受一个泛型参数 `T`。
@@ -380,10 +380,10 @@ z.string().check(z.email()).parse("user@example.com")
 
 所有 Zod 错误的基类是 `$ZodError`。
 
-> 出于性能考虑，`$ZodError` *不*继承内置的 `Error` 类！因此使用 `instanceof Error` 会返回 `false`。
+> 出于性能考虑，`$ZodError` *不会* 继承内置的 `Error` 类。`.parse()` 抛出的错误及 `.safeParse()` 返回的错误是 `$ZodRealError` 实例，会继承该类，因此 `instanceof Error` 返回 `true`。
 
 - `zod` 包实现了 `$ZodError` 的子类 `ZodError`，带有一些额外的便捷方法。
-- `zod/mini` 子包直接使用 `$ZodError`
+- `zod/mini` 子包直接使用 `$ZodRealError`
 
 ```ts
 export class $ZodError<T = unknown> implements Error {

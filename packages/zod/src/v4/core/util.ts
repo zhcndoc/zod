@@ -241,10 +241,11 @@ export type HasSize = { size: number };
 export type HasLength = { length: number }; // string | Array<unknown> | Set<unknown> | File;
 export type Numeric = number | bigint | Date;
 export type SafeParseResult<T> = SafeParseSuccess<T> | SafeParseError<T>;
-export type SafeParseSuccess<T> = { success: true; data: T; error?: never };
+export type SafeParseSuccess<T> = { success: true; data: T; error?: never; issues?: never };
 export type SafeParseError<T> = {
   success: false;
   data?: never;
+  issues: errors.$ZodIssue[];
   error: errors.$ZodError<T>;
 };
 
@@ -288,6 +289,15 @@ export function joinValues<T extends Primitive[]>(array: T, separator = "|"): st
 export function jsonStringifyReplacer(_: string, value: any): any {
   if (typeof value === "bigint") return value.toString();
   return value;
+}
+
+// any replacer drops V8 off its JSON fast path, so only retry with it when a bigint throws
+export function stringifyIssues(issues: unknown): string {
+  try {
+    return JSON.stringify(issues, null, 2);
+  } catch {
+    return JSON.stringify(issues, jsonStringifyReplacer, 2);
+  }
 }
 
 // the accessor lives on a shared prototype: an own accessor makes every box a dictionary-mode object (~360 B and a slow load per read against ~100 B and an inlined getter here)
@@ -345,7 +355,13 @@ export function defineLazy<T, K extends keyof T>(object: T, key: K, getter: () =
       }
       if (value === undefined) {
         value = EVALUATING;
-        value = getter();
+        try {
+          value = getter();
+        } catch (err) {
+          // memoize nothing, so a later read runs the getter again
+          value = undefined;
+          throw err;
+        }
       }
       return value;
     },
@@ -358,6 +374,13 @@ export function defineLazy<T, K extends keyof T>(object: T, key: K, getter: () =
     },
     configurable: true,
   });
+}
+
+// the key an assignment would write, converted once so a `__proto__` guard and the write see the same key
+export function toPropertyKey(key: unknown): PropertyKey {
+  return typeof key === "object" || typeof key === "function"
+    ? Reflect.ownKeys({ [key as any]: 0 })[0]!
+    : (key as PropertyKey);
 }
 
 export function objectClone(obj: object) {
@@ -430,8 +453,8 @@ function mirrorShape(
 ): void {
   const raw = sourceShape(source);
   for (const key of keys) {
-    const desc = Object.getOwnPropertyDescriptor(raw, key)!;
-    if (!desc.enumerable) continue;
+    const desc = Object.getOwnPropertyDescriptor(raw, key);
+    if (!desc?.enumerable) continue;
     if (desc.get) {
       deferProp(target, key, () => {
         const value = (source._zod.def.shape as any)[key];
@@ -444,15 +467,31 @@ function mirrorShape(
 // same, for a plain shape a caller passed rather than a schema's
 function mirrorProps(target: object, source: Record<PropertyKey, any>): void {
   for (const key of Reflect.ownKeys(source)) {
-    const desc = Object.getOwnPropertyDescriptor(source, key)!;
-    if (!desc.enumerable) continue;
+    const desc = Object.getOwnPropertyDescriptor(source, key);
+    if (!desc?.enumerable) continue;
     if (desc.get) deferProp(target, key, () => source[key as any]);
     else putProp(target, key, desc.value);
   }
 }
 
+// a spread copies an enumerable, writable, configurable data property exactly, and nothing else
+function spreadable(obj: object): boolean {
+  for (const key of Reflect.ownKeys(obj)) {
+    const desc = Object.getOwnPropertyDescriptor(obj, key)!;
+    if (!desc.writable || !desc.enumerable || !desc.configurable) return false;
+  }
+  return true;
+}
+
 export function mergeDefs(...defs: Record<string, any>[]): any {
-  const mergedDescriptors: Record<string, PropertyDescriptor> = {};
+  if (defs.every(spreadable)) {
+    let merged = {};
+    for (const def of defs) merged = { ...merged, ...def };
+    return merged;
+  }
+
+  // null prototype, so an own `__proto__` key is copied like any other rather than swallowed by the inherited setter
+  const mergedDescriptors: Record<string, PropertyDescriptor> = Object.create(null);
 
   for (const def of defs) {
     const descriptors = Object.getOwnPropertyDescriptors(def);
@@ -670,13 +709,16 @@ export function normalizeParams<T>(_params: T): Normalize<T> {
   const params: any = _params;
 
   if (!params) return {} as any;
-  if (typeof params === "string") return { error: () => params } as any;
+  // `serialize()` tells a constant message from an error map by its name and these unused parameters
+  if (typeof params === "string") return { error: (_a: any, _b: any, _c: any) => params } as any;
   if (params?.message !== undefined) {
     if (params?.error !== undefined) throw new Error("Cannot specify both `message` and `error` params");
     params.error = params.message;
   }
   delete params.message;
-  if (typeof params.error === "string") return { ...params, error: () => params.error } as any;
+  if (typeof params.error === "string") {
+    return { ...params, error: (_a: any, _b: any, _c: any) => params.error } as any;
+  }
   return params;
 }
 
@@ -737,7 +779,7 @@ export type FromCleanMap<T extends schemas.$ZodLooseShape> = {
   [k in keyof T as k extends `?${infer K}` ? K : k extends `${infer K}?` ? K : k]: k;
 };
 
-// Wrapped in a `@__PURE__` IIFE: esbuild never tree-shakes a top-level initializer that contains a member access on `Number`, so the bare object literal survived into every bundle.
+// Wrapped in a pure-annotated IIFE: esbuild never tree-shakes a top-level initializer that contains a member access on `Number`, so the bare object literal survived into every bundle.
 export const NUMBER_FORMAT_RANGES: Record<checks.$ZodNumberFormats, [number, number]> = /*@__PURE__*/ (() => ({
   safeint: [Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER],
   int32: [-2147483648, 2147483647],
@@ -930,14 +972,49 @@ export function prefixIssues(path: PropertyKey, issues: errors.$ZodRawIssue[]): 
   });
 }
 
+/** Prefixes each issue's path with `path` in place and appends it to `target`. */
+export function pushPrefixed(target: errors.$ZodRawIssue[], path: PropertyKey, issues: errors.$ZodRawIssue[]): void {
+  // a loop, since spreading a long list into push() overflows the stack
+  for (const iss of issues) {
+    (iss as any).path ??= [];
+    (iss as any).path.unshift(path);
+    target.push(iss);
+  }
+}
+
 export function unwrapMessage(message: string | { message: string } | undefined | null): string | undefined {
   return typeof message === "string" ? message : message?.message;
 }
 
 /* A check holds no link back to the schema it is attached to — the same check instance is shared by every clone of that schema — so the owner is stamped onto the issues a check just raised, at the only point where both are in scope. Runs on the failure path only; `start` is the issue count from before the check ran. */
+/** The size checks of `defChecks` that set an upper bound ahead of any check that may rewrite the value, each paired with it. */
+export function sizeCaps(defChecks: checks.$ZodCheck<never>[] | undefined): [number, checks.$ZodCheck<never>][] {
+  const caps: [number, checks.$ZodCheck<never>][] = [];
+  for (const ch of defChecks ?? []) {
+    const d = ch._zod.def as any;
+    // an overwrite, or a check function without a predicate, may replace the value a later bound reads
+    if (d.check === "overwrite" || (d.check === "custom" && !d.fn)) break;
+    if (!/_(length|size)$|_equals$/.test(d.check)) continue;
+    const max = d.maximum ?? d.length ?? d.size;
+    if (max >= 0) caps.push([max, ch]);
+  }
+  return caps;
+}
+
 export function attachSchema(issues: errors.$ZodRawIssue[], start: number, inst: schemas.$ZodType): void {
   for (let i = start; i < issues.length; i++) {
-    (issues[i] as any).schema ??= inst;
+    const iss = issues[i] as any;
+    iss.schema ??= inst;
+    // a check may push a path it reuses across parses, and receivers prefix it in place
+    if (iss.path) iss.path = iss.path.slice();
+  }
+}
+
+/** Gives each issue from `start` on its own path, since receivers prefix a path in place. */
+export function ownPaths(issues: errors.$ZodRawIssue[], start: number): void {
+  for (let i = start; i < issues.length; i++) {
+    const iss = issues[i] as any;
+    if (iss.path) iss.path = iss.path.slice();
   }
 }
 
@@ -1045,7 +1122,8 @@ export function issue(...args: [string | errors.$ZodRawIssue, any?, any?]): erro
     };
   }
 
-  return { ...iss };
+  // a fresh path, since receivers prefix it in place and the caller may reuse the array
+  return iss.path ? { ...iss, path: [...iss.path] } : { ...iss };
 }
 
 export function cleanEnum(obj: Record<string, EnumValue>): EnumValue[] {
@@ -1258,7 +1336,7 @@ export function installLazyProp(inst: object, key: string, make: (self: any) => 
       // Shadowed before computing, so a re-entrant read from a self-referential shape resolves to undefined instead of running the getter again. A data property rather than an accessor: an own accessor is the dictionary-mode transition this exists to avoid.
       const desc = { configurable: true, writable: true, enumerable, value: undefined as unknown };
       Object.defineProperty(this, key, desc);
-      // a compute that throws leaves the shadow behind, so later reads answer undefined instead of re-throwing; `defineLazy` did the same, and `defineLazyInternal`'s delete-on-catch would cost bytes in every bundle for a case only a throwing user getter reaches
+      // a compute that throws leaves the shadow behind, so later reads answer undefined instead of re-throwing; `defineLazyInternal`'s delete-on-catch would cost bytes in every bundle for a case only a throwing user getter reaches
       desc.value = make(this);
       Object.defineProperty(this, key, desc);
       return desc.value;
@@ -1272,9 +1350,26 @@ export function installLazyProp(inst: object, key: string, make: (self: any) => 
 /** Marks the thunk `_catch` synthesises for a constant catch value. `Function.length` cannot tell that thunk from a user callback — rest and defaulted parameters both report arity 0 — and a user callback reads `ctx.error`, whose issues only finalize correctly against the caller's per-parse error map. Provenance can say what arity cannot. A plain string key rather than `Symbol.for`, whose call at module scope no bundler can prove pure — the same shape that anchored `urlCanParse` into every build. */
 export const CONSTANT_CATCH = "~constantCatch";
 
-/** Wraps a constant catch value in a thunk tagged with {@link CONSTANT_CATCH}. */
+/** Wraps a constant catch value in a thunk tagged with {@link CONSTANT_CATCH} that shallow-clones it on every call. */
 export function constantCatch<T>(value: T): () => T {
-  const fn = () => value;
+  const fn = () => shallowClone(value);
   (fn as { [CONSTANT_CATCH]?: boolean })[CONSTANT_CATCH] = true;
   return fn;
+}
+
+/** Marks the `defaultValue` getter of a primitive constant default, which returns that primitive and does nothing else. */
+export const CONSTANT_DEFAULT = "~constantDefault";
+
+/** Marks the predicate `z.stringFormat()` builds from a pattern with that pattern. */
+export const PATTERN_FN = "~patternFn";
+
+/** Marks the `defaultValue` getter of a factory default with the factory, so `serialize()` can name it. */
+export const DEFAULT_FN = "~defaultFn";
+
+/** Builds a default or prefault def whose `defaultValue` calls a factory on every read and shallow-clones a constant. */
+export function defaultDef(type: "default" | "prefault", innerType: unknown, value: unknown): any {
+  const get = typeof value === "function" ? () => value() : () => shallowClone(value);
+  if (Object(value) !== value) (get as { [CONSTANT_DEFAULT]?: boolean })[CONSTANT_DEFAULT] = true;
+  else if (typeof value === "function") (get as { [DEFAULT_FN]?: unknown })[DEFAULT_FN] = value;
+  return Object.defineProperty({ type, innerType }, "defaultValue", { get, enumerable: true, configurable: true });
 }

@@ -2,9 +2,9 @@ FROM node:24-bookworm AS builder
 
 WORKDIR /app
 
-ENV CI=true
+ENV CI=true HUSKY=0
 
-RUN npm install -g @nubjs/nub@0.8.3
+RUN npm install -g @nubjs/nub@0.11.6
 
 COPY . .
 

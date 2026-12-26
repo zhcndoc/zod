@@ -49,6 +49,8 @@ export interface ParsePayload<T = unknown> {
   /** @internal Set when the value came from a repeat visit to a node still being
    * parsed. Its checks run on the node itself, against the finished value. */
   memo?: boolean | undefined;
+  /** @internal Set when an issue stopped part of the parse, so the value is unfinished. */
+  stopped?: boolean | undefined;
 }
 
 export type CheckFn<T> = (input: ParsePayload<T>) => util.MaybeAsync<void>;
@@ -223,13 +225,8 @@ export const $ZodType: core.$constructor<$ZodType> = /*@__PURE__*/ core.$constru
       }
     }
 
-    if (checks.length === 0) {
-      // deferred initializer inst._zod.parse is not yet defined
-      inst._zod.deferred ??= [];
-      inst._zod.deferred?.push(() => {
-        inst._zod.run = inst._zod.parse;
-      });
-    } else {
+    // without checks, the constructor points `run` at the final `parse` once every initializer has run
+    if (checks.length) {
       const runChecks = (
         payload: ParsePayload,
         checks: checks.$ZodCheck<never>[],
@@ -242,10 +239,12 @@ export const $ZodType: core.$constructor<$ZodType> = /*@__PURE__*/ core.$constru
         let asyncResult!: Promise<unknown> | undefined;
         for (const ch of checks) {
           if (ch._zod.def.when) {
-            if (util.explicitlyAborted(payload)) continue;
+            // under validate a container that stopped early leaves its value unfinished
+            if (util.explicitlyAborted(payload) || (payload.stopped && ctx?.abortEarly)) continue;
             const shouldRun = ch._zod.def.when(payload);
             if (!shouldRun) continue;
           } else if (isAborted) {
+            payload.stopped = true;
             continue;
           }
           const currLen = payload.issues.length;
@@ -280,10 +279,7 @@ export const $ZodType: core.$constructor<$ZodType> = /*@__PURE__*/ core.$constru
 
       const handleCanaryResult = (canary: ParsePayload, payload: ParsePayload, ctx: ParseContextInternal) => {
         // abort if the canary is aborted
-        if (util.aborted(canary)) {
-          canary.aborted = true;
-          return canary;
-        }
+        if (util.aborted(canary)) return canary;
 
         // run checks first, then
         const checkResult = runChecks(payload, checks, ctx);
@@ -545,6 +541,9 @@ export function validateURL(
   return parseURLObject(trimmed, def);
 }
 
+// curl and urllib read `http://a.com\@b.com` as host `b.com`, the URL parser as `a.com`
+const backslashInAuthority = /^[^:]*:[/\\\t\n\r]*[^/\\?#]*\\/;
+
 /** Parses a URL while preserving the non-normalizing HTTP guard. */
 export function parseURLObject(
   trimmed: string,
@@ -554,6 +553,7 @@ export function parseURLObject(
   if (!def.normalize && def.protocol?.source === regexes.httpProtocol.source && !/^https?:\/\//i.test(trimmed)) {
     return URL_BAD_FORMAT;
   }
+  if (!def.normalize && trimmed.includes("\\") && backslashInAuthority.test(trimmed)) return URL_BAD_FORMAT;
 
   try {
     if (typeof URL !== "undefined") {
@@ -568,10 +568,13 @@ export function parseURLObject(
 }
 
 const asciiTabOrNewline = /[\t\n\r]/g;
+// non-global, so `test` keeps no `lastIndex`
+const hasAsciiTabOrNewline = /[\t\n\r]/;
 
 /** The URL parser deletes every ASCII tab, LF and CR from its input before it parses, so `new URL("https://exa\nmple.com")` reports on `example.com`. Applying the same deletion to the returned value closes the half of that divergence which can move the host; the parser's other rewrite, stripping C0 controls at the edges, cannot. */
 export function stripTabAndNewline(value: string): string {
-  return value.replace(asciiTabOrNewline, "");
+  // almost no URL has one, and `test` costs a third less than a `replace` that finds nothing
+  return hasAsciiTabOrNewline.test(value) ? value.replace(asciiTabOrNewline, "") : value;
 }
 
 export function urlHostnameOk(url: URL, hostname: RegExp): boolean {
@@ -1844,9 +1847,39 @@ export interface $ZodArrayInternals<T extends SomeType = $ZodType> extends _$Zod
 
 export interface $ZodArray<T extends SomeType = $ZodType> extends $ZodType<any, any, $ZodArrayInternals<T>> {}
 
-function handleArrayResult(result: ParsePayload<any>, final: ParsePayload<any[]>, index: number) {
+// an oversized container fails its leading size checks before any element is parsed
+function capSize(inst: $ZodType, size: (input: any) => number): void {
+  const caps = util.sizeCaps(inst._zod.def.checks);
+  if (!caps.length) return;
+  const cap = Math.min(...caps.map((c) => c[0]));
+  const parse = inst._zod.parse;
+  inst._zod.parse = (payload, ctx) => {
+    const n = size(payload.value);
+    // an encode runs checks between a check-free first pass and the real one, so the first pass is where elements are spared
+    if (n > cap && (ctx?.direction === "backward") === !!ctx?.skipChecks) {
+      for (const [max, ch] of util.sizeCaps(inst._zod.def.checks)) {
+        if (n > max && ch._zod.def.when!(payload)) {
+          const start = payload.issues.length;
+          ch._zod.check(payload as ParsePayload<never>);
+          // the value is still the raw input, so no later check may read it
+          (payload.issues[start] as { continue?: boolean }).continue = false;
+          util.attachSchema(payload.issues, start, inst);
+          return payload;
+        }
+      }
+    }
+    return parse(payload, ctx);
+  };
+}
+
+const arraySize = (input: unknown): number => (Array.isArray(input) ? input.length : -1);
+const mapSize = (input: unknown): number => (input instanceof Map ? input.size : -1);
+const setSize = (input: unknown): number => (input instanceof Set ? input.size : -1);
+
+/** @internal */
+export function handleArrayResult(result: ParsePayload<any>, final: ParsePayload<any[]>, index: number): void {
   if (result.issues.length) {
-    final.issues.push(...util.prefixIssues(index, result.issues));
+    util.pushPrefixed(final.issues, index, result.issues);
   }
   final.value[index] = result.value;
 }
@@ -1889,7 +1922,10 @@ export const $ZodArray: core.$constructor<$ZodArray> = /*@__PURE__*/ core.$const
       } else {
         handleArrayResult(result, payload, i);
         // the element's payload is authoritative here, since handleArrayResult forwards every issue; an object's is not, because it drops a failed absent optional
-        if (abortEarly && result.issues.length !== 0 && util.aborted(result)) break;
+        if (abortEarly && result.issues.length !== 0 && util.aborted(result)) {
+          payload.stopped = true;
+          break;
+        }
       }
     }
 
@@ -1899,6 +1935,7 @@ export const $ZodArray: core.$constructor<$ZodArray> = /*@__PURE__*/ core.$const
 
     return payload; //handleArrayResultsAsync(parseResults, final);
   };
+  capSize(inst, arraySize);
 });
 
 //////////////////////////////////////////
@@ -1970,14 +2007,15 @@ export type $InferObjectInput<T extends $ZodLooseShape, Extra extends Record<str
         } & Extra
       >;
 
-function handlePropertyResult(
+/** @internal */
+export function handlePropertyResult(
   result: ParsePayload,
   final: ParsePayload,
   key: PropertyKey,
   input: any,
   optin: "optional" | "defaulted" | undefined,
   optout: "optional" | undefined
-) {
+): void {
   const isPresent = key in input;
   const isOptionalOut = optout === "optional";
   // The middle rung means "absence permitted, nothing supplied in its place", so an absent key contributes nothing — whatever the schema made of `undefined` is invented, not substituted. Only `optional` reaches this with a value: `defaulted` substitutes, and a schema that isn't optional-out has to keep the key.
@@ -1989,7 +2027,7 @@ function handlePropertyResult(
     if (optin !== undefined && isOptionalOut && !isPresent) {
       return;
     }
-    final.issues.push(...util.prefixIssues(key, result.issues));
+    util.pushPrefixed(final.issues, key, result.issues);
   }
 
   if (!isPresent && optin === undefined) {
@@ -2090,12 +2128,25 @@ function normalizeDef(def: $ZodObjectDef) {
   };
 }
 
+type NormalizedDef = ReturnType<typeof normalizeDef>;
+
+// keyed by def, so an object's interpreted parse and its compiled one share a single normalization
+const normalizedDefs = /*@__PURE__*/ new WeakMap<$ZodObjectDef, NormalizedDef>();
+function normalized(def: $ZodObjectDef): NormalizedDef {
+  let value = normalizedDefs.get(def);
+  if (!value) {
+    value = normalizeDef(def);
+    normalizedDefs.set(def, value);
+  }
+  return value;
+}
+
 function handleCatchall(
   proms: Promise<any>[],
   input: any,
   payload: ParsePayload,
   ctx: ParseContextInternal,
-  def: ReturnType<typeof normalizeDef>,
+  def: NormalizedDef,
   inst: $ZodObject,
   abortEarly: boolean
 ) {
@@ -2109,7 +2160,10 @@ function handleCatchall(
   let seen = 0;
   for (const key in input) {
     if (abortEarly && payload.issues.length !== seen) {
-      if (util.aborted(payload, seen)) break;
+      if (util.aborted(payload, seen)) {
+        payload.stopped = true;
+        break;
+      }
       seen = payload.issues.length;
     }
     // Must precede the __proto__ branch: a declared key is not unrecognized, even though the shape loop deliberately strips __proto__ from the parsed output.
@@ -2167,8 +2221,6 @@ export const $ZodObject: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$con
     Object.defineProperty(def, "shape", { get });
   }
 
-  const _normalized = util.cached(() => normalizeDef(def));
-
   util.defineLazyInternal(inst, "propValues", (zod) => {
     const shape = zod.def.shape;
     const propValues: util.PropValues = {};
@@ -2189,12 +2241,12 @@ export const $ZodObject: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$con
   const isObject = util.isObject;
   const catchall = def.catchall;
 
-  let value!: typeof _normalized.value;
+  let value: NormalizedDef | undefined;
   const memo = core.globalConfig.memoizer;
   memo?.attach(inst);
 
   inst._zod.parse = (payload, ctx) => {
-    value ??= _normalized.value;
+    value ??= normalized(def);
     const input = payload.value;
     if (!isObject(input)) {
       payload.issues.push({
@@ -2215,7 +2267,10 @@ export const $ZodObject: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$con
 
     for (const key of value.allKeys) {
       if (abortEarly && payload.issues.length !== seen) {
-        if (util.aborted(payload, seen)) break;
+        if (util.aborted(payload, seen)) {
+          payload.stopped = true;
+          break;
+        }
         seen = payload.issues.length;
       }
       if (key === "__proto__") continue;
@@ -2235,9 +2290,47 @@ export const $ZodObject: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$con
       return proms.length ? Promise.all(proms).then(() => payload) : payload;
     }
 
-    return handleCatchall(proms, input, payload, ctx, _normalized.value, inst, abortEarly === true);
+    return handleCatchall(proms, input, payload, ctx, value, inst, abortEarly === true);
   };
 });
+
+// moves a key's issues onto the object's payload under that key; true when an `abortEarly` parse stops there
+function keyIssues(
+  payload: ParsePayload,
+  result: ParsePayload,
+  key: PropertyKey,
+  ctx: ParseContextInternal | undefined,
+  out: object
+): boolean {
+  // the issues alone decide, as in the interpreted path: a pipe flags `aborted` on issues that still continue
+  let stop = false;
+  for (const iss of result.issues as { path?: PropertyKey[]; continue?: boolean }[]) {
+    if (iss.path) iss.path.unshift(key);
+    else iss.path = [key];
+    payload.issues.push(iss as errors.$ZodRawIssue);
+    if (iss.continue !== true) stop = true;
+  }
+  if (!stop || !ctx?.abortEarly) return false;
+  payload.value = out;
+  payload.stopped = true;
+  return true;
+}
+
+// reports a required key the input lacks; true when an `abortEarly` parse stops there
+function keyMissing(
+  payload: ParsePayload,
+  key: PropertyKey,
+  ctx: ParseContextInternal | undefined,
+  out: object
+): boolean {
+  payload.issues.push({ code: "invalid_type", expected: "nonoptional", input: undefined, path: [key] } as any);
+  if (ctx?.abortEarly) {
+    payload.value = out;
+    payload.stopped = true;
+    return true;
+  }
+  return false;
+}
 
 export const $ZodObjectJIT: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$constructor(
   "$ZodObjectJIT",
@@ -2246,146 +2339,83 @@ export const $ZodObjectJIT: core.$constructor<$ZodObject> = /*@__PURE__*/ core.$
     $ZodObject.init(inst, def);
 
     const superParse = inst._zod.parse;
-    const _normalized = util.cached(() => normalizeDef(def));
-
     const memo = core.globalConfig.memoizer;
 
     const generateFastpass = (shape: any) => {
-      const normalized = _normalized.value;
-      const syms = normalized.symbolKeys;
+      const { allKeys, symbolKeys: syms } = normalized(def);
       // a symbol has no source literal, so it is read as `syms[i]` off the closed-over scope
-      const doc = new Doc(["payload", "ctx"], { shape, inst, memo, syms });
-
-      const parseStr = (k: string) => `shape[${k}]._zod.run({ value: input[${k}], issues: [] }, ctx)`;
-
-      // prefixes in place, like util.prefixIssues. newResult must land before the early return: a catchall runs after this and would otherwise write onto the caller's input
-      const prefixStr = (id: string, k: string) => `
-          let ${id}_ab = false;
-          for (let i = 0; i < ${id}.issues.length; i++) {
-            const iss = ${id}.issues[i];
-            iss.path = iss.path ? [${k}, ...iss.path] : [${k}];
-            payload.issues.push(iss);
-            if (iss.continue !== true) ${id}_ab = true;
-          }
-          if (${id}_ab && ctx && ctx.abortEarly) {
-            payload.value = newResult;
-            return payload;
-          }`;
+      const doc = new Doc(["payload", "ctx"], { shape, inst, memo, syms, fail: keyIssues, missing: keyMissing });
 
       doc.write(`const input = payload.value;`);
-
-      const ids: any = Object.create(null);
-      let counter = 0;
-      for (const key of normalized.allKeys) {
-        ids[key] = `key_${counter++}`;
-      }
-
-      // A: preserve key order {
+      // newResult must land before an early return: a catchall runs after this and would otherwise write onto the caller's input
       doc.write(memo ? `const newResult = memo.alloc(inst, payload, {}, ctx);` : `const newResult = {};`);
-      for (const key of normalized.allKeys) {
+      for (let i = 0; i < allKeys.length; i++) {
+        const key = allKeys[i]!;
         if (key === "__proto__") continue;
-        const id = ids[key];
+        const id = `key_${i}`;
         const k = typeof key === "symbol" ? `syms[${syms.indexOf(key)}]` : util.esc(key);
-        const isPresent = `${k} in input`;
-        const schema = shape[key];
-        const optin = schema?._zod?.optin;
-        const isOptionalIn = optin !== undefined;
-        const isOptionalOut = schema?._zod?.optout === "optional";
+        const optin = shape[key]._zod.optin;
+        const fail = `${id}.issues.length && fail(payload, ${id}, ${k}, ctx, newResult)`;
 
-        doc.write(`const ${id} = ${parseStr(k)};`);
-
-        if (isOptionalIn && isOptionalOut) {
-          // For optional-in/out schemas, ignore errors on absent keys — and, like the interpreted path, drop the value produced alongside them. The middle rung goes further: it permits absence without supplying anything in its place, so an absent key contributes nothing at all.
+        doc.write(`const ${id} = shape[${k}]._zod.run({ value: input[${k}], issues: [] }, ctx);`);
+        if (optin === undefined) {
+          doc.write(`const ${id}_present = ${k} in input;
+if (${id}.issues.length ? fail(payload, ${id}, ${k}, ctx, newResult) : !${id}_present && missing(payload, ${k}, ctx, newResult)) return payload;
+if (${id}_present) newResult[${k}] = ${id}.value;`);
+        } else if (shape[key]._zod.optout === "optional") {
+          // like the interpreted path: an absent key that failed contributes nothing, and on the `optional` rung neither does one that passed
           const assign = optin === "optional" ? `${id}_present` : `${id}.value !== undefined || ${id}_present`;
-          doc.write(`
-        const ${id}_present = ${isPresent};
-        if (!${id}.issues.length || ${id}_present) {
-          if (${id}.issues.length) {${prefixStr(id, k)}
-          }
-
-          if (${assign}) {
-            newResult[${k}] = ${id}.value;
-          }
-        }
-
-      `);
-        } else if (!isOptionalIn) {
-          doc.write(`
-        const ${id}_present = ${isPresent};
-        if (${id}.issues.length) {${prefixStr(id, k)}
-        }
-        if (!${id}_present && !${id}.issues.length) {
-          payload.issues.push({
-            code: "invalid_type",
-            expected: "nonoptional",
-            input: undefined,
-            path: [${k}]
-          });
-          if (ctx && ctx.abortEarly) {
-            payload.value = newResult;
-            return payload;
-          }
-        }
-
-        if (${id}_present) {
-          newResult[${k}] = ${id}.value;
-        }
-
-      `);
+          doc.write(`const ${id}_present = ${k} in input;
+if (!${id}.issues.length || ${id}_present) {
+  if (${fail}) return payload;
+  if (${assign}) newResult[${k}] = ${id}.value;
+}`);
         } else {
-          doc.write(`
-        if (${id}.issues.length) {${prefixStr(id, k)}
-        }
-      `);
-          if (optin === "defaulted") {
-            doc.write(`newResult[${k}] = ${id}.value;`);
-          } else {
-            doc.write(`
-        if (${id}.value !== undefined || ${isPresent}) {
-          newResult[${k}] = ${id}.value;
-        }
-      `);
-          }
+          doc.write(`if (${fail}) return payload;`);
+          doc.write(
+            optin === "defaulted"
+              ? `newResult[${k}] = ${id}.value;`
+              : `if (${id}.value !== undefined || ${k} in input) newResult[${k}] = ${id}.value;`
+          );
         }
       }
 
       doc.write(`payload.value = newResult;`);
       doc.write(`return payload;`);
       // closing `shape` in is what pays: turbofan specializes the parser against that one shape object, so every `shape[k]._zod.run` folds to a known callee. as a parameter it stays a generic load and measures 13% slower even with the forwarding frame gone
-      return doc.compile() as (payload: any, ctx: any) => any;
+      return doc.compile() as (payload: ParsePayload, ctx: ParseContextInternal) => ParsePayload;
     };
 
-    let fastpass!: ReturnType<typeof generateFastpass>;
+    let fastpass: ReturnType<typeof generateFastpass> | undefined;
+    // interpreted until the third synchronous parse, so a schema parsed once or twice never pays to compile
+    let warm = core.globalConfig.jitWarmup ?? 2;
 
     const isObject = util.isObject;
     const jit = !core.globalConfig.jitless;
-    const allowsEval = util.allowsEval;
-
-    const fastEnabled = jit && allowsEval.value; // && !def.catchall;
     const catchall = def.catchall;
 
-    let value!: typeof _normalized.value;
+    let value: NormalizedDef | undefined;
 
     inst._zod.parse = (payload, ctx) => {
-      value ??= _normalized.value;
-      const input = payload.value;
-      if (!isObject(input)) {
-        payload.issues.push({
-          expected: "object",
-          code: "invalid_type",
-          input,
-          inst,
-        });
-        return payload;
-      }
+      if (jit && ctx?.async === false && ctx.jitless !== true && (fastpass || (warm-- <= 0 && util.allowsEval.value))) {
+        const input = payload.value;
+        if (!isObject(input)) {
+          payload.issues.push({
+            expected: "object",
+            code: "invalid_type",
+            input,
+            inst,
+          });
+          return payload;
+        }
 
-      if (jit && fastEnabled && ctx?.async === false && ctx.jitless !== true) {
         // always synchronous
-        if (!fastpass) fastpass = generateFastpass(def.shape);
+        fastpass ??= generateFastpass(def.shape);
         payload = fastpass(payload, ctx);
 
         if (!catchall) return payload;
-        return handleCatchall([], input, payload, ctx, value, inst, ctx?.abortEarly === true);
+        value ??= normalized(def);
+        return handleCatchall([], input, payload, ctx, value, inst, ctx.abortEarly === true);
       }
 
       return superParse(payload, ctx);
@@ -2437,10 +2467,14 @@ function handleUnionResults(results: ParsePayload[], final: ParsePayload, inst: 
     }
   }
 
-  const nonaborted = results.filter((r) => !util.aborted(r));
-  if (nonaborted.length === 1) {
-    final.value = nonaborted[0].value;
-    return nonaborted[0];
+  let matched = results.filter((r) => !util.aborted(r));
+  // failing that, an option only checks rejected still matched the input's type
+  if (!matched.length) {
+    matched = results.filter((r) => !r.aborted && r.issues.every((iss) => iss.continue !== undefined));
+  }
+  if (matched.length === 1) {
+    final.value = matched[0].value;
+    return matched[0];
   }
 
   final.issues.push({
@@ -2784,6 +2818,8 @@ export interface $ZodIntersectionDef<Left extends SomeType = $ZodType, Right ext
   type: "intersection";
   left: Left;
   right: Right;
+  /** Reports every key either side rejects, as JSON Schema's `allOf` does. */
+  independent?: boolean | undefined;
 }
 
 export interface $ZodIntersectionInternals<A extends SomeType = $ZodType, B extends SomeType = $ZodType>
@@ -2814,83 +2850,81 @@ export const $ZodIntersection: core.$constructor<$ZodIntersection> = /*@__PURE__
 
       if (async) {
         return Promise.all([left, right]).then(([left, right]) => {
-          return handleIntersectionResults(payload, left, right);
+          return handleIntersectionResults(payload, left, right, def.independent);
         });
       }
 
-      return handleIntersectionResults(payload, left, right);
+      return handleIntersectionResults(payload, left, right, def.independent);
     };
   }
 );
 
+// each left output node's merged output, kept as [right node, output] until a second right node meets it
+type MergedPairs = Map<object, [object, object] | Map<object, object>>;
+
 export function mergeValues(
   a: any,
-  b: any
+  b: any,
+  // made once a shared key holds objects, so a pair reached again, around a cycle or through a repeated pair of nodes, reuses its output
+  seen?: MergedPairs
 ): { valid: true; data: any } | { valid: false; mergeErrorPath: (string | number)[] } {
-  // const aType = parse.t(a);
-  // const bType = parse.t(b);
-
   if (a === b) {
     return { valid: true, data: a };
   }
   if (a instanceof Date && b instanceof Date && +a === +b) {
     return { valid: true, data: a };
   }
-  if (util.isPlainObject(a) && util.isPlainObject(b)) {
-    const bKeys = Object.keys(b);
-    const sharedKeys = Object.keys(a).filter((key) => bKeys.indexOf(key) !== -1);
-
-    const newObj: any = { ...a, ...b };
-    if (Object.prototype.hasOwnProperty.call(newObj, "__proto__")) delete newObj.__proto__;
-    for (const key of sharedKeys) {
-      if (key === "__proto__") continue;
-      const sharedValue = mergeValues(a[key], b[key]);
-      if (!sharedValue.valid) {
-        return {
-          valid: false,
-          mergeErrorPath: [key, ...sharedValue.mergeErrorPath],
-        };
-      }
-      newObj[key] = sharedValue.data;
-    }
-
-    return { valid: true, data: newObj };
+  const isObj = util.isPlainObject(a) && util.isPlainObject(b);
+  if (!isObj && (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length)) {
+    return { valid: false, mergeErrorPath: [] };
   }
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) {
-      return { valid: false, mergeErrorPath: [] };
-    }
-
-    const newArray: unknown[] = [];
-    for (let index = 0; index < a.length; index++) {
-      const itemA = a[index];
-      const itemB = b[index];
-      const sharedValue = mergeValues(itemA, itemB);
-
-      if (!sharedValue.valid) {
-        return {
-          valid: false,
-          mergeErrorPath: [index, ...sharedValue.mergeErrorPath],
-        };
-      }
-
-      newArray.push(sharedValue.data);
-    }
-
-    return { valid: true, data: newArray };
+  const row = seen?.get(a);
+  const prev = row instanceof Map ? row.get(b) : row?.[0] === b ? row[1] : undefined;
+  if (prev) return { valid: true, data: prev };
+  const merged: any = isObj ? { ...a, ...b } : [];
+  if (seen) {
+    if (!row) seen.set(a, [b, merged]);
+    else if (row instanceof Map) row.set(b, merged);
+    else seen.set(a, new Map([row, [b, merged]]));
   }
+  if (isObj && Object.prototype.hasOwnProperty.call(merged, "__proto__")) delete merged.__proto__;
 
-  return { valid: false, mergeErrorPath: [] };
+  // an array is walked by index, never through a `keys` it may carry
+  const keys = isObj ? Object.keys(a) : undefined;
+  const length = keys ? keys.length : (a as unknown[]).length;
+  for (let i = 0; i < length; i++) {
+    const key: string | number = keys ? keys[i]! : i;
+    // own and enumerable is exactly membership in `Object.keys(b)`, without a scan per key
+    if (keys && (key === "__proto__" || !Object.prototype.propertyIsEnumerable.call(b, key))) continue;
+    const x = (a as any)[key];
+    const y = (b as any)[key];
+    if (!seen && x !== y && x !== null && typeof x === "object") seen = new Map([[a, [b, merged]]]);
+    const sharedValue = mergeValues(x, y, seen);
+    if (!sharedValue.valid) {
+      return {
+        valid: false,
+        mergeErrorPath: [key, ...sharedValue.mergeErrorPath],
+      };
+    }
+    merged[key] = sharedValue.data;
+  }
+  return { valid: true, data: merged };
 }
 
-function handleIntersectionResults(result: ParsePayload, left: ParsePayload, right: ParsePayload): ParsePayload {
+function handleIntersectionResults(
+  result: ParsePayload,
+  left: ParsePayload,
+  right: ParsePayload,
+  independent?: boolean
+): ParsePayload {
   // Track which side(s) reject each key. A key rejection is reported only when BOTH sides reject it, so a key owned by one branch survives the other's key schema. strictObject reports these as unrecognized_keys; a record with an open key schema reports one invalid_key per key.
-  const unrecKeys = new Map<string, { l?: true; r?: true }>();
+  const unrecKeys = new Map<string, { l?: true; r?: true; u?: true }>();
   let unrecIssue: errors.$ZodRawIssue | undefined;
   const keyIssues = new Map<string, errors.$ZodRawIssue>();
 
   const collect = (iss: errors.$ZodRawIssue, side: "l" | "r"): boolean => {
     let keys: string[];
+    if (independent) return false;
     if (iss.code === "unrecognized_keys" && !iss.path?.length) {
       unrecIssue ??= iss;
       keys = iss.keys as string[];
@@ -2902,12 +2936,19 @@ function handleIntersectionResults(result: ParsePayload, left: ParsePayload, rig
       return false;
     }
     for (const k of keys) {
-      if (!unrecKeys.has(k)) unrecKeys.set(k, {});
-      unrecKeys.get(k)![side] = true;
+      let flags = unrecKeys.get(k);
+      if (!flags) {
+        flags = {};
+        unrecKeys.set(k, flags);
+      }
+      flags[side] = true;
+      // `u` marks the keys the reported unrecognized_keys issue lists
+      if (iss === unrecIssue) flags.u = true;
     }
     return true;
   };
 
+  const n = result.issues.length;
   for (const iss of left.issues) {
     if (!collect(iss, "l")) result.issues.push(iss);
   }
@@ -2916,14 +2957,24 @@ function handleIntersectionResults(result: ParsePayload, left: ParsePayload, rig
     if (!collect(iss, "r")) result.issues.push(iss);
   }
 
+  // a side that stopped early never ran past its key check, so with nothing else to report every key rejection stands
+  const stopped = left.aborted || left.stopped || right.aborted || right.stopped;
+  const keep = stopped && result.issues.length === n;
+
   // Report only keys rejected by BOTH sides
-  const bothKeys = [...unrecKeys].filter(([, f]) => f.l && f.r).map(([k]) => k);
-  if (bothKeys.length) {
-    const aggregated = unrecIssue ? bothKeys.filter((k) => (unrecIssue!.keys as string[]).includes(k)) : [];
-    if (aggregated.length) result.issues.push({ ...unrecIssue!, keys: aggregated });
-    for (const k of bothKeys) {
-      if (!aggregated.includes(k) && keyIssues.has(k)) result.issues.push(keyIssues.get(k)!);
-    }
+  const aggregated: string[] = [];
+  const rejected: errors.$ZodRawIssue[] = [];
+  for (const [k, f] of unrecKeys) {
+    if (!keep && (!f.l || !f.r)) continue;
+    if (f.u) aggregated.push(k);
+    else if (keyIssues.has(k)) rejected.push(keyIssues.get(k)!);
+  }
+  if (aggregated.length) result.issues.push({ ...unrecIssue!, keys: aggregated });
+  for (const iss of rejected) result.issues.push(iss);
+  // already failing, and an unfinished value has nothing to merge
+  if (stopped) {
+    result.stopped = true;
+    return result;
   }
 
   const merged = mergeValues(left.value, right.value);
@@ -3071,30 +3122,36 @@ export const $ZodTuple: core.$constructor<$ZodTuple> = /*@__PURE__*/ core.$const
       }
     }
 
+    const restStart = payload.issues.length;
     // sound because rest is non-empty exactly when every fixed index is present, the one case handleTupleResults cannot discard an item's issues
     if (def.rest && !itemAborted) {
-      let i = items.length - 1;
-      const rest = input.slice(items.length);
-      let seen = payload.issues.length;
-      for (const el of rest) {
+      let seen = restStart;
+      // the loop's own `let i` gives each async element its own index
+      for (let i = items.length; i < input.length; i++) {
         if (abortEarly && payload.issues.length !== seen) {
-          if (util.aborted(payload, seen)) break;
+          if (util.aborted(payload, seen)) {
+            payload.stopped = true;
+            break;
+          }
           seen = payload.issues.length;
         }
-        i++;
-        const result = def.rest._zod.run({ value: el, issues: [] }, ctx);
+        const result = def.rest._zod.run({ value: input[i], issues: [] }, ctx);
         if (result instanceof Promise) {
           proms.push(result.then((r) => handleTupleResult(r, payload, i)));
         } else {
           handleTupleResult(result, payload, i);
         }
       }
+    } else if (itemAborted && input.length > items.length) {
+      payload.stopped = true;
     }
 
     if (proms.length) {
-      return Promise.all(proms).then(() => handleTupleResults(itemResults, payload, items, input, optoutStart));
+      return Promise.all(proms).then(() =>
+        handleTupleResults(itemResults, payload, items, input, optoutStart, restStart)
+      );
     }
-    return handleTupleResults(itemResults, payload, items, input, optoutStart);
+    return handleTupleResults(itemResults, payload, items, input, optoutStart, restStart);
   };
 });
 
@@ -3109,7 +3166,7 @@ function getTupleOptStart(items: readonly $ZodType[], key: "optin" | "optout") {
 
 function handleTupleResult(result: ParsePayload, final: ParsePayload<any[]>, index: number) {
   if (result.issues.length) {
-    final.issues.push(...util.prefixIssues(index, result.issues));
+    util.pushPrefixed(final.issues, index, result.issues);
   }
   final.value[index] = result.value;
 }
@@ -3119,8 +3176,11 @@ function handleTupleResults(
   final: ParsePayload<any[]>,
   items: readonly $ZodType[],
   input: unknown[],
-  optoutStart: number
+  optoutStart: number,
+  restStart: number
 ) {
+  // the rest's issues move behind the fixed items', so the issue order follows the path
+  const restIssues = final.issues.length > restStart ? final.issues.splice(restStart) : undefined;
   // Walk results in order. Mirror $ZodObject's swallow-on-absent-optional rule, but only after `optoutStart`: the first index where the output tuple tail can be absent.
   for (let i = 0; i < items.length; i++) {
     const r = itemResults[i];
@@ -3135,10 +3195,11 @@ function handleTupleResults(
         final.value.length = i;
         break;
       }
-      final.issues.push(...util.prefixIssues(i, r.issues));
+      util.pushPrefixed(final.issues, i, r.issues);
     }
     final.value[i] = r.value;
   }
+  if (restIssues) for (const iss of restIssues) final.issues.push(iss);
 
   // Drop trailing slots that produced `undefined` for absent input
   // (the array analog of an absent optional key on an object). The
@@ -3218,8 +3279,11 @@ export type $InferZodRecordInput<
     : Record<core.input<Key> & PropertyKey, core.input<Value>>;
 
 export interface $ZodRecordInternals<Key extends $ZodRecordKey = $ZodRecordKey, Value extends SomeType = $ZodType>
-  extends $ZodTypeInternals<$InferZodRecordOutput<Key, Value>, $InferZodRecordInput<Key, Value>> {
+  extends $ZodTypeInternals {
   def: $ZodRecordDef<Key, Value>;
+  // members rather than base type arguments, which TypeScript 7.1 reports as circular for `z.json()`
+  output: $InferZodRecordOutput<Key, Value>;
+  input: $InferZodRecordInput<Key, Value>;
   isst: errors.$ZodIssueInvalidType | errors.$ZodIssueInvalidKey<Record<PropertyKey, unknown>>;
   optin?: "optional" | undefined;
   optout?: "optional" | undefined;
@@ -3277,7 +3341,7 @@ export const $ZodRecord: core.$constructor<$ZodRecord> = /*@__PURE__*/ core.$con
             });
             continue;
           }
-          const outKey = keyResult.value as PropertyKey;
+          const outKey = util.toPropertyKey(keyResult.value);
           if (outKey === "__proto__") continue;
           const result = def.valueType._zod.run({ value: input[key], issues: [] }, ctx);
 
@@ -3285,14 +3349,14 @@ export const $ZodRecord: core.$constructor<$ZodRecord> = /*@__PURE__*/ core.$con
             proms.push(
               result.then((result) => {
                 if (result.issues.length) {
-                  payload.issues.push(...util.prefixIssues(key, result.issues));
+                  util.pushPrefixed(payload.issues, key, result.issues);
                 }
                 payload.value[outKey] = result.value;
               })
             );
           } else {
             if (result.issues.length) {
-              payload.issues.push(...util.prefixIssues(key, result.issues));
+              util.pushPrefixed(payload.issues, key, result.issues);
             }
             payload.value[outKey] = result.value;
           }
@@ -3328,7 +3392,6 @@ export const $ZodRecord: core.$constructor<$ZodRecord> = /*@__PURE__*/ core.$con
       let unrecognized!: string[];
       // Reflect.ownKeys for Symbol-key support; filter non-enumerable to match z.object()
       for (const key of Reflect.ownKeys(input)) {
-        if (key === "__proto__") continue;
         if (!Object.prototype.propertyIsEnumerable.call(input, key)) continue;
         let keyResult = def.keyType._zod.run({ value: key, issues: [] }, ctx);
         if (keyResult instanceof Promise) {
@@ -3349,8 +3412,8 @@ export const $ZodRecord: core.$constructor<$ZodRecord> = /*@__PURE__*/ core.$con
 
         if (keyResult.issues.length) {
           if (def.mode === "loose") {
-            // Pass through unchanged
-            payload.value[key] = input[key];
+            // pass through unchanged, except __proto__, which would replace the result prototype
+            if (key !== "__proto__") payload.value[key] = input[key];
           } else if (values) {
             unrecognized = unrecognized ?? [];
             unrecognized.push(key as string);
@@ -3368,9 +3431,9 @@ export const $ZodRecord: core.$constructor<$ZodRecord> = /*@__PURE__*/ core.$con
           continue;
         }
 
-        // the guard above tests the raw input key, but the key schema can normalize an ordinary key into __proto__; re-check the key we actually write under
-        const outKey = keyResult.value as PropertyKey;
-        if (outKey === "__proto__") continue;
+        // never write an input __proto__, even renamed, nor a key normalized into __proto__
+        const outKey = util.toPropertyKey(keyResult.value);
+        if (key === "__proto__" || outKey === "__proto__") continue;
 
         const result = def.valueType._zod.run({ value: input[key], issues: [] }, ctx);
 
@@ -3378,14 +3441,14 @@ export const $ZodRecord: core.$constructor<$ZodRecord> = /*@__PURE__*/ core.$con
           proms.push(
             result.then((result) => {
               if (result.issues.length) {
-                payload.issues.push(...util.prefixIssues(key, result.issues));
+                util.pushPrefixed(payload.issues, key, result.issues);
               }
               payload.value[outKey] = result.value;
             })
           );
         } else {
           if (result.issues.length) {
-            payload.issues.push(...util.prefixIssues(key, result.issues));
+            util.pushPrefixed(payload.issues, key, result.issues);
           }
           payload.value[outKey] = result.value;
         }
@@ -3460,7 +3523,10 @@ export const $ZodMap: core.$constructor<$ZodMap> = /*@__PURE__*/ core.$construct
 
     for (const [key, value] of input) {
       if (abortEarly && payload.issues.length !== seen) {
-        if (util.aborted(payload, seen)) break;
+        if (util.aborted(payload, seen)) {
+          payload.stopped = true;
+          break;
+        }
         seen = payload.issues.length;
       }
       const keyResult = def.keyType._zod.run({ value: key, issues: [] }, ctx);
@@ -3480,6 +3546,7 @@ export const $ZodMap: core.$constructor<$ZodMap> = /*@__PURE__*/ core.$construct
     if (proms.length) return Promise.all(proms).then(() => payload);
     return payload;
   };
+  capSize(inst, mapSize);
 });
 
 function handleMapResult(
@@ -3493,7 +3560,7 @@ function handleMapResult(
 ): void {
   if (keyResult.issues.length) {
     if (util.propertyKeyTypes.has(typeof key)) {
-      final.issues.push(...util.prefixIssues(key as PropertyKey, keyResult.issues));
+      util.pushPrefixed(final.issues, key as PropertyKey, keyResult.issues);
     } else {
       final.issues.push({
         code: "invalid_key",
@@ -3507,7 +3574,7 @@ function handleMapResult(
   }
   if (valueResult.issues.length) {
     if (util.propertyKeyTypes.has(typeof key)) {
-      final.issues.push(...util.prefixIssues(key as PropertyKey, valueResult.issues));
+      util.pushPrefixed(final.issues, key as PropertyKey, valueResult.issues);
     } else {
       final.issues.push({
         origin: "map",
@@ -3570,7 +3637,10 @@ export const $ZodSet: core.$constructor<$ZodSet> = /*@__PURE__*/ core.$construct
     let seen = payload.issues.length;
     for (const item of input) {
       if (abortEarly && payload.issues.length !== seen) {
-        if (util.aborted(payload, seen)) break;
+        if (util.aborted(payload, seen)) {
+          payload.stopped = true;
+          break;
+        }
         seen = payload.issues.length;
       }
       const result = def.valueType._zod.run({ value: item, issues: [] }, ctx);
@@ -3582,11 +3652,12 @@ export const $ZodSet: core.$constructor<$ZodSet> = /*@__PURE__*/ core.$construct
     if (proms.length) return Promise.all(proms).then(() => payload);
     return payload;
   };
+  capSize(inst, setSize);
 });
 
 function handleSetResult(result: ParsePayload, final: ParsePayload<Set<any>>) {
   if (result.issues.length) {
-    final.issues.push(...result.issues);
+    for (const iss of result.issues) final.issues.push(iss);
   }
   final.value.add(result.value);
 }
@@ -3843,11 +3914,13 @@ export const $ZodTransform: core.$constructor<$ZodTransform> = /*@__PURE__*/ cor
         throw new core.$ZodEncodeError(inst.constructor.name);
       }
 
+      const start = payload.issues.length;
       const _out = def.transform(payload.value, payload);
       if (ctx.async) {
         const output = _out instanceof Promise ? _out : Promise.resolve(_out);
         return output.then((output) => {
           payload.value = output;
+          if (payload.issues.length !== start) util.ownPaths(payload.issues, start);
           return payload;
         });
       }
@@ -3857,6 +3930,7 @@ export const $ZodTransform: core.$constructor<$ZodTransform> = /*@__PURE__*/ cor
       }
 
       payload.value = _out;
+      if (payload.issues.length !== start) util.ownPaths(payload.issues, start);
       return payload;
     };
   }
@@ -4445,7 +4519,7 @@ export const $ZodPipe: core.$constructor<$ZodPipe> = /*@__PURE__*/ core.$constru
 
 function handlePipeResult(left: ParsePayload, next: $ZodType, ctx: ParseContextInternal) {
   // Any issue stops the pipe, so a failing refinement never feeds its transform. An unrecognized key is the exception: it describes the input's extra properties, not the value being piped, and an enclosing intersection may yet reconcile it.
-  if (left.issues.some((iss) => iss.code !== "unrecognized_keys")) {
+  if (left.stopped || left.issues.some((iss) => iss.code !== "unrecognized_keys")) {
     // prevent further checks
     left.aborted = true;
     return left;
@@ -4532,6 +4606,7 @@ function handleCodecTxResult(left: ParsePayload, value: any, nextSchema: SomeTyp
   // Check if transform added any issues
   if (left.issues.length) {
     left.aborted = true;
+    util.ownPaths(left.issues, 0);
     return left;
   }
 
@@ -4641,6 +4716,8 @@ export interface $ZodTemplateLiteralDef extends $ZodTypeDef {
 export interface $ZodTemplateLiteralInternals<Template extends string = string>
   extends $ZodTypeInternals<Template, Template> {
   pattern: RegExp;
+  /** @internal `pattern` rewritten to match the same strings without polynomial backtracking. */
+  matcher: RegExp;
   def: $ZodTemplateLiteralDef;
   isst: errors.$ZodIssueInvalidType;
 }
@@ -4743,26 +4820,62 @@ function partPattern(schema: $ZodType): string | undefined {
   return leafPattern(schema);
 }
 
+const catchAll = /^\[\\s\\S\](?:\*|\{(\d+),\})$/;
+const loneBackslash = /(?:^|[^\\])(?:\\\\)*\\$/;
+
+// the public source, plus a parse-time one where a catch-all followed by a literal and another catch-all stops at the literal's first occurrence, since the next catch-all absorbs any later split
+function templateSources(parts: $ZodTemplateLiteralPart[]): [string, string] {
+  const regexParts: string[] = [];
+  let fast = "";
+  // escaped literal text after the pending catch-all, whose minimum length is `min` (-1 when none is pending)
+  let lit = "";
+  let min = -1;
+  const flush = () => {
+    if (min >= 0) fast += `[\\s\\S]{${min},}${lit}`;
+    min = -1;
+    lit = "";
+  };
+  for (const part of parts) {
+    let src: string;
+    // undefined for a literal, null for any other non-catch-all part
+    let any: RegExpExecArray | null | undefined;
+    if (typeof part === "object" && part !== null) {
+      // is Zod schema
+      const source = partPattern(part);
+      if (!source) {
+        throw new Error(`Invalid template literal part, no pattern found: ${[...(part as any)._zod.traits].shift()}`);
+      }
+      src = util.cleanRegex(source);
+      any = catchAll.exec(src);
+      // a lone trailing backslash would escape the catch-all's first character
+      if (any && loneBackslash.test(regexParts.join(""))) any = null;
+    } else if (part === null || util.primitiveTypes.has(typeof part)) {
+      src = util.escapeRegex(`${part}`);
+    } else {
+      throw new Error(`Invalid template literal part: ${part}`);
+    }
+    if (any) {
+      if (lit) fast += `[\\s\\S]{${min}}(?:(?!${lit})[\\s\\S])*${lit}`;
+      min = (lit || min < 0 ? 0 : min) + (+any[1]! || 0);
+      lit = "";
+    } else if (any === undefined && min >= 0) lit += src;
+    else {
+      flush();
+      fast += src;
+    }
+    regexParts.push(src);
+  }
+  flush();
+  return [regexParts.join(""), fast];
+}
+
 export const $ZodTemplateLiteral: core.$constructor<$ZodTemplateLiteral> = /*@__PURE__*/ core.$constructor(
   "$ZodTemplateLiteral",
   (inst, def) => {
     $ZodType.init(inst, def);
-    const regexParts: string[] = [];
-    for (const part of def.parts) {
-      if (typeof part === "object" && part !== null) {
-        // is Zod schema
-        const source = partPattern(part);
-        if (!source) {
-          throw new Error(`Invalid template literal part, no pattern found: ${[...(part as any)._zod.traits].shift()}`);
-        }
-        regexParts.push(util.cleanRegex(source));
-      } else if (part === null || util.primitiveTypes.has(typeof part)) {
-        regexParts.push(util.escapeRegex(`${part}`));
-      } else {
-        throw new Error(`Invalid template literal part: ${part}`);
-      }
-    }
-    inst._zod.pattern = new RegExp(`^${regexParts.join("")}$`);
+    const [source, fast] = templateSources(def.parts);
+    inst._zod.pattern = new RegExp(`^${source}$`);
+    inst._zod.matcher = fast === source ? inst._zod.pattern : new RegExp(`^${fast}$`);
 
     inst._zod.parse = (payload, _ctx) => {
       if (typeof payload.value !== "string") {
@@ -4775,9 +4888,7 @@ export const $ZodTemplateLiteral: core.$constructor<$ZodTemplateLiteral> = /*@__
         return payload;
       }
 
-      inst._zod.pattern.lastIndex = 0;
-
-      if (!inst._zod.pattern.test(payload.value)) {
+      if (!inst._zod.matcher.test(payload.value)) {
         payload.issues.push({
           input: payload.value,
           inst,

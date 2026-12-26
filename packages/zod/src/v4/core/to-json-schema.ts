@@ -103,6 +103,8 @@ export interface Seen {
   isParent?: boolean | undefined;
   /** Schema to inherit JSON Schema properties from (set by processor for wrappers) */
   ref?: schemas.$ZodType | null;
+  /** Maps the flattened `ref` schema to what this schema inherits in its place */
+  inherit?: ((ref: JSONSchema.BaseSchema) => JSONSchema.BaseSchema) | undefined;
   /** JSON Schema property path for this schema */
   path?: (string | number)[] | undefined;
 }
@@ -142,6 +144,8 @@ export interface ToJSONSchemaContext {
   reused: "ref" | "inline";
   /** The `allOf` array of each intersection encountered during traversal, innermost first. `finalize` folds every emitted object holding one; see `foldIntersection`. */
   intersections: JSONSchema.BaseSchema[][];
+  /** The `allOf` arrays of intersections that keep every operand's key rejections. */
+  independent: WeakSet<JSONSchema.BaseSchema[]>;
   /** Rewrites a processor deferred to `finalize`, where the flatten has resolved every ref and the union branches are in place. */
   deferred: (() => void)[];
   external?:
@@ -182,6 +186,7 @@ export function initializeContext(params: JSONSchemaGeneratorParams): ToJSONSche
     cycles: params?.cycles ?? "ref",
     reused: params?.reused ?? "inline",
     intersections: [],
+    independent: new WeakSet(),
     deferred: [],
     external: params?.external ?? undefined,
   };
@@ -590,14 +595,15 @@ export function finalize<T extends schemas.$ZodType>(
 
       const refSeen = ctx.seen.get(ref)!;
       const refSchema = refSeen.schema;
+      const inherited = seen.inherit ? seen.inherit(refSchema) : refSchema;
 
       // merge referenced schema into current
-      if (refSchema.$ref && (ctx.target === "draft-07" || ctx.target === "draft-04" || ctx.target === "openapi-3.0")) {
+      if (inherited.$ref && (ctx.target === "draft-07" || ctx.target === "draft-04" || ctx.target === "openapi-3.0")) {
         // older drafts can't combine $ref with other properties
         schema.allOf = schema.allOf ?? [];
-        schema.allOf.push(refSchema);
+        schema.allOf.push(inherited);
       } else {
-        assignProps(schema, refSchema);
+        assignProps(schema, inherited);
       }
       // restore child's own properties (child wins)
       assignProps(schema, _cached);

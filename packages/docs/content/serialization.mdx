@@ -1,0 +1,203 @@
+---
+title: "序列化"
+description: "如何在 Zod schema 和 JSON 之间转换"
+---
+
+import { Callout } from "fumadocs-ui/components/callout"
+
+<Callout type="warn">
+  **实验性功能**。`z.serialize()` 和 `z.deserialize()` 尚未纳入 Zod 的稳定 API。格式可能随版本更改。在 `zod@4.6.8` 中引入。
+</Callout>
+
+要将 schema 转成 JSON，请使用 `z.serialize()`。输出结构对应 schema 的定义：
+
+```ts
+import * as z from "zod";
+
+const User = z.object({
+  name: z.string().min(1, "Required"),
+  email: z.email(),
+  role: z.enum(["admin", "user"]).default("user"),
+});
+
+z.serialize(User);
+// => {
+//   $zod: "4.6.8",
+//   type: "object",
+//   shape: {
+//     name: { type: "string", checks: [{ check: "min_length", error: "Required", minimum: 1 }] },
+//     email: { type: "string", format: "email", check: "string_format", abort: false },
+//     role: {
+//       type: "default",
+//       innerType: { type: "enum", entries: { admin: "admin", user: "user" } },
+//       defaultValue: "user",
+//     },
+//   },
+// }
+```
+
+要重建 schema，请将 JSON 传给 `z.deserialize()`：
+
+```ts
+const json = z.serialize(User);
+const Rebuilt = z.deserialize(json);
+
+Rebuilt.parse({ name: "Ana", email: "ana@example.com" });
+// => { name: "Ana", email: "ana@example.com", role: "user" }
+```
+
+重建得到的 schema 与其他 schema 具备相同的方法。在 Zod Mini 中，`z.deserialize()` 会构建 Zod Mini schema。
+
+<Callout type="warn">
+  请只反序列化可信文档。文档可以包含任意正则表达式，其中耗时过长的表达式可能导致应用长时间挂起。
+</Callout>
+
+## 函数
+
+自定义校验、转换及其他函数无法直接转换成 JSON，所以 `z.serialize()` 会抛出异常：
+
+```ts
+const isEven = (n: number) => n % 2 === 0;
+const Even = z.number().refine(isEven, "Must be even");
+
+z.serialize(Even);
+// Error: serialize: cannot serialize the function at .checks[0].fn; name it in the `functions` param
+```
+
+如需保留函数，请在 `functions` 中为其命名。将同一映射传给 `z.deserialize()`：
+
+```ts
+const json = z.serialize(Even, { functions: { isEven } });
+// => {
+//   $zod: "4.6.8",
+//   type: "number",
+//   checks: [{ type: "custom", check: "custom", fn: { $fn: "isEven" }, error: "Must be even" }],
+// }
+
+z.deserialize(json, { functions: { isEven } });
+```
+
+`.trim()`、`.toLowerCase()`、`.toUpperCase()` 和 `.slugify()` 背后的函数已命名。传给 `.superRefine()` 和 `.check()` 的函数无法命名，这种情况下请使用 `.refine()`。
+
+在 Zod Mini 中重建的转换没有 `ctx.addIssue()` 方法。请改为向 `ctx.issues` 追加问题，这在 Zod 和 Zod Mini 中均可用。
+
+## 非严格模式
+
+默认情况下，遇到无法表示的部分，`z.serialize()` 会抛出异常，例如未命名的函数、以符号为键的属性、或 Zod schema 子类：
+
+```ts
+class Name extends z.ZodString {}
+
+z.serialize(new Name({ type: "string" }));
+// Error: serialize: cannot serialize a subclass of ZodString at the root, which would rebuild as a String
+```
+
+使用 `strict: false` 可以省略无法表示的部分：
+
+```ts
+const Post = z.object({
+  title: z.string().refine((s) => s.trim() !== ""),
+  length: z.string().transform((s) => s.length),
+});
+
+z.serialize(Post, { strict: false });
+// => {
+//   $zod: "4.6.8",
+//   type: "object",
+//   shape: {
+//     title: { type: "string" },
+//     length: { type: "pipe", in: { type: "string" }, out: { type: "any" } },
+//   },
+// }
+```
+
+使用未命名函数的检查和错误消息会被移除。针对已移除的转换或编解码器的结果运行的检查也会被移除。无法表示的 schema 会被替换成较简单的形式：
+
+| Schema | 替换结果 |
+| --- | --- |
+| 包装器，例如 `.default()` | 包装器内的 schema，省略包装器自己的检查 |
+| 编解码器 | 输入 schema |
+| 自定义字符串格式 | `z.string()` |
+| 子类 | 父类 |
+| 其他 | `z.any()` |
+
+转换被移除后，其后的 schema 保留，并检查未转换的值。这种情况下请勿使用重建的 schema 验证输入，因为它可能拒绝原 schema 接受的输入。
+
+使用相同选项调用 `z.deserialize()`，可以读取引用了本地缺失函数的文档。
+
+## 版本
+
+每份文档都在 `$zod` 中记录生成它的 Zod 版本。默认情况下，`z.deserialize()` 会拒绝由更新的次要版本或另一个主要版本生成的文档：
+
+```ts
+z.deserialize({ $zod: "4.7.0", type: "string" });
+// Error: deserialize: the document was written by Zod 4.7.0, which this version (4.6.8) can't read; pass `strict: false` to read it anyway
+```
+
+## JSON 无法表示的值
+
+JSON 无法表示的值使用以 `$` 开头的键标记：
+
+```ts
+z.serialize(z.date().default(new Date("2020-01-01")));
+// => {
+//   $zod: "4.6.8",
+//   type: "default",
+//   innerType: { type: "date" },
+//   defaultValue: { $date: "2020-01-01T00:00:00.000Z" },
+// }
+```
+
+| 标记 | 内容 |
+| --- | --- |
+| `$bigint` | 字符串形式的 `bigint` |
+| `$date` | `Date`，以 ISO 格式字符串或 `"Invalid Date"` 表示 |
+| `$regexp` | `"/source/flags"` 格式的 `RegExp` 实例 |
+| `$number` | `NaN`、`Infinity`、`-Infinity` 或 `-0` |
+| `$undefined` | `undefined` |
+| `$symbol` | 来自 `Symbol.for()` 的符号 |
+| `$map` | 以条目数组表示的 `Map` |
+| `$set` | 以数组表示的 `Set` |
+| `$fn` | 函数名称 |
+
+如果普通对象只有一个键且以 `$` 开头，会用 `$escape` 包装该对象。
+
+## 共享和递归 schema
+
+一个 schema 被多次使用或包含对自己的引用时，只写入一次并赋予 `$id`，每次再次使用都以 `$ref` 表示：
+
+```ts
+const Category = z.object({
+  name: z.string(),
+  get children() {
+    return z.array(Category);
+  },
+});
+
+z.serialize(Category);
+// => {
+//   $zod: "4.6.8",
+//   $id: "schema0",
+//   type: "object",
+//   shape: {
+//     name: { type: "string" },
+//     children: { type: "array", element: { $ref: "schema0" } },
+//   },
+// }
+```
+
+## 元数据
+
+`z.globalRegistry` 中的元数据存放在 `meta` 下，例如 `.describe()` 附加的描述：
+
+```ts
+z.serialize(z.string().describe("Full name"));
+// => { $zod: "4.6.8", type: "string", meta: { description: "Full name" } }
+```
+
+要从其他注册表读取，请传入 `metadata`。重建时要注册到另一个注册表，请传入 `registry`。
+
+```ts
+z.serialize(schema, { metadata: myRegistry });
+z.deserialize(json, { registry: myRegistry });
+```

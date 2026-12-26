@@ -26,7 +26,7 @@ Each ZodError has an `issues` property that is an array of `ZodIssues`. Each iss
 
 `ZodIssue` is _not_ a class. It is a [discriminated union](https://www.typescriptlang.org/docs/handbook/2/narrowing.html#discriminated-unions).
 
-The link above is the best way to learn about the concept. Discriminated unions are an ideal way to represent a data structures that may be one of many possible variants. You can see all the possible variants defined [here](https://github.com/colinhacks/zod/blob/main/src/ZodError.ts). They are also described in the table below if you prefer.
+上述链接对这一概念有详细说明。可辨识联合适用于表示存在多种变体的数据结构。[这里](https://github.com/colinhacks/zod/blob/main/packages/zod/src/v3/ZodError.ts)列出了所有变体。也可直接查阅下表。
 
 _Every_ ZodIssue has these fields:
 

@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, test } from "vitest";
+import { describe, expect, expectTypeOf, test, vi } from "vitest";
 import * as z from "zod/v4";
 import * as core from "zod/v4/core";
 
@@ -603,6 +603,44 @@ test("empty shape", () => {
   expect(() => a.parse([], { jitless: true })).toThrow();
 });
 
+test.skipIf(core.globalConfig.postProcessor)("an object compiles its fast path once it has parsed enough times", () => {
+  const compile = vi.spyOn(core.Doc.prototype, "compile");
+  try {
+    const schema = z.object({ a: z.string() });
+    // a jitless parse neither compiles nor counts toward the warm-up
+    expect(schema.parse({ a: "x" }, { jitless: true })).toEqual({ a: "x" });
+    for (let i = 0; i < (core.globalConfig.jitWarmup ?? 2); i++) expect(schema.safeParse({ a: i }).success).toBe(false);
+    expect(compile).not.toHaveBeenCalled();
+
+    expect(schema.parse({ a: "x" })).toEqual({ a: "x" });
+    expect(schema.safeParse({ a: 1 }).error!.issues[0]!.path).toEqual(["a"]);
+    expect(compile).toHaveBeenCalledTimes(1);
+  } finally {
+    compile.mockRestore();
+  }
+});
+
+test("an abortEarly parse stops at the same key compiled or interpreted", () => {
+  // the pipe flags its result aborted, but the refinement's issue continues, so the parse goes on to `b`
+  const schema = z.object({
+    a: z
+      .string()
+      .refine(() => false)
+      .pipe(z.string()),
+    b: z.number(),
+    c: z.number(),
+  });
+  const paths = (jitless: boolean) =>
+    (
+      schema._zod.run(
+        { value: { a: "x", b: "y", c: "z" }, issues: [] },
+        { async: false, abortEarly: true, jitless }
+      ) as z.core.ParsePayload
+    ).issues.map((iss) => iss.path);
+  for (let i = 0; i < 4; i++) expect(paths(false)).toEqual([["a"], ["b"]]);
+  expect(paths(true)).toEqual([["a"], ["b"]]);
+});
+
 test("zodtype assignability", () => {
   // Does not error
   z.object({ hello: z.string().optional() }) satisfies z.ZodType<{ hello?: string | undefined }>;
@@ -892,6 +930,15 @@ describe("__proto__ as a declared shape key", () => {
         .extend({ c: z.boolean() })
         .safeParse({ b: 1, [sym]: true, c: true }).success
     ).toBe(true);
+  });
+
+  // a Proxy or a patched global can list a key with no descriptor, which the spread skips like a non-enumerable one
+  test("a shape key with no descriptor is skipped", () => {
+    const blank = () => new Proxy({ name: z.string() }, { getOwnPropertyDescriptor: () => undefined });
+
+    expect(z.object(blank()).parse({ name: "x" })).toEqual({});
+    expect(z.object(blank()).extend({ id: z.number() }).parse({ name: "x", id: 1 })).toEqual({ id: 1 });
+    expect(z.object({ id: z.number() }).extend(blank()).parse({ name: "x", id: 1 })).toEqual({ id: 1 });
   });
 
   test("shape helpers preserve a declared key", () => {

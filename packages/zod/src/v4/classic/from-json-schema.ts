@@ -3,15 +3,9 @@ import { type $ZodRegistry, globalRegistry } from "../core/registries.js";
 import { assignProp, isPlainObject } from "../core/util.js";
 import * as _checks from "./checks.js";
 import * as _iso from "./iso.js";
-import * as _schemas from "./schemas.js";
 import type { ZodNumber, ZodString, ZodType } from "./schemas.js";
-
-// Local z object to avoid circular dependency with ../index.js
-const z = {
-  ..._schemas,
-  ..._checks,
-  iso: _iso,
-};
+// not ../index.js, which would be circular
+import * as z from "./schemas.js";
 
 type JSONSchemaVersion = "draft-2020-12" | "draft-7" | "draft-4" | "openapi-3.0";
 
@@ -22,7 +16,6 @@ interface FromJSONSchemaParams {
 
 interface ConversionContext {
   version: JSONSchemaVersion;
-  defs: Record<string, JSONSchema.JSONSchema>;
   refs: Map<string, ZodType>;
   processing: Set<string>;
   rootSchema: JSONSchema.JSONSchema;
@@ -129,28 +122,30 @@ function decodeJSONPointerSegment(segment: string): string {
   return segment.replace(/~1/g, "/").replace(/~0/g, "~");
 }
 
-function resolveRef(ref: string, ctx: ConversionContext): JSONSchema.JSONSchema {
+function resolveRef(ref: string, ctx: ConversionContext): JSONSchema.JSONSchema | boolean {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
 
-  const path = ref.slice(1).split("/").filter(Boolean);
-
-  // Handle root reference "#"
-  if (path.length === 0) {
-    return ctx.rootSchema;
+  const pointer = ref.slice(1);
+  // a plain-name fragment ("#foo") is an anchor, not a JSON Pointer
+  if (pointer !== "" && !pointer.startsWith("/")) {
+    throw new Error(`Reference not found: ${ref}`);
   }
 
-  const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-
-  if (path[0] === defsKey) {
-    const key = path[1] === undefined ? undefined : decodeJSONPointerSegment(path[1]);
-    if (!key || !ctx.defs[key]) {
+  // walk every segment, so a pointer into a definition reaches the subschema it names rather than the definition
+  let target: unknown = ctx.rootSchema;
+  for (const segment of pointer.split("/").filter(Boolean)) {
+    const key = decodeJSONPointerSegment(segment);
+    if (typeof target !== "object" || target === null || !Object.prototype.hasOwnProperty.call(target, key)) {
       throw new Error(`Reference not found: ${ref}`);
     }
-    return ctx.defs[key]!;
+    target = (target as Record<string, unknown>)[key];
   }
 
+  if (typeof target === "boolean" || (typeof target === "object" && target !== null && !Array.isArray(target))) {
+    return target as JSONSchema.JSONSchema | boolean;
+  }
   throw new Error(`Reference not found: ${ref}`);
 }
 
@@ -297,6 +292,11 @@ function containsRef(value: unknown): boolean {
     if (!SCHEMA_MAP_KEYWORDS.has(key) || typeof sub !== "object" || sub === null) return false;
     return Object.values(sub).some(containsRef);
   });
+}
+
+// every JSON Schema conjunction goes through here: each member must accept on its own, so no key one member rejects is reconciled by another
+function allOf(left: ZodType, right: ZodType): ZodType {
+  return new z.ZodIntersection({ type: "intersection", left: left as any, right: right as any, independent: true });
 }
 
 function plural(n: number): string {
@@ -515,13 +515,13 @@ function convertBaseSchema(schema: JSONSchema.JSONSchema, ctx: ConversionContext
         } else if (format === "uuid" || format === "guid") {
           stringSchema = stringSchema.check(z.uuid());
         } else if (format === "date-time") {
-          stringSchema = stringSchema.check(z.iso.datetime({ offset: true }));
+          stringSchema = stringSchema.check(_iso.datetime({ offset: true }));
         } else if (format === "date") {
-          stringSchema = stringSchema.check(z.iso.date());
+          stringSchema = stringSchema.check(_iso.date());
         } else if (format === "time") {
-          stringSchema = stringSchema.check(z.regex(fullTime));
+          stringSchema = stringSchema.check(_checks.regex(fullTime));
         } else if (format === "duration") {
-          stringSchema = stringSchema.check(z.iso.duration());
+          stringSchema = stringSchema.check(_iso.duration());
         } else if (format === "hostname") {
           stringSchema = stringSchema.check(z.hostname());
         } else if (format === "ipv4") {
@@ -666,9 +666,9 @@ function convertBaseSchema(schema: JSONSchema.JSONSchema, ctx: ConversionContext
           zodSchema = schemasToIntersect[0]!;
         } else {
           // Chain intersections: (A & B) & C & D ...
-          let result = z.intersection(schemasToIntersect[0]!, schemasToIntersect[1]!);
+          let result = allOf(schemasToIntersect[0]!, schemasToIntersect[1]!);
           for (let i = 2; i < schemasToIntersect.length; i++) {
-            result = z.intersection(result, schemasToIntersect[i]!);
+            result = allOf(result, schemasToIntersect[i]!);
           }
           zodSchema = result;
         }
@@ -745,10 +745,10 @@ function convertBaseSchema(schema: JSONSchema.JSONSchema, ctx: ConversionContext
         zodSchema = rest ? tupleSchema.rest(rest) : tupleSchema;
         // Apply minItems/maxItems constraints to tuples
         if (typeof schema.minItems === "number") {
-          zodSchema = zodSchema.check(z.minLength(schema.minItems));
+          zodSchema = zodSchema.check(_checks.minLength(schema.minItems));
         }
         if (typeof schema.maxItems === "number") {
-          zodSchema = zodSchema.check(z.maxLength(schema.maxItems));
+          zodSchema = zodSchema.check(_checks.maxLength(schema.maxItems));
         }
       } else if (Array.isArray(items)) {
         // Tuple with items array (draft-7)
@@ -760,10 +760,10 @@ function convertBaseSchema(schema: JSONSchema.JSONSchema, ctx: ConversionContext
         zodSchema = rest ? tupleSchema.rest(rest) : tupleSchema;
         // Apply minItems/maxItems constraints to tuples
         if (typeof schema.minItems === "number") {
-          zodSchema = zodSchema.check(z.minLength(schema.minItems));
+          zodSchema = zodSchema.check(_checks.minLength(schema.minItems));
         }
         if (typeof schema.maxItems === "number") {
-          zodSchema = zodSchema.check(z.maxLength(schema.maxItems));
+          zodSchema = zodSchema.check(_checks.maxLength(schema.maxItems));
         }
       } else if (items !== undefined) {
         // Regular array
@@ -820,14 +820,14 @@ function convertSchema(schema: JSONSchema.JSONSchema | boolean, ctx: ConversionC
   if (schema.anyOf && Array.isArray(schema.anyOf)) {
     const options = schema.anyOf.map((s) => convertSchema(s, ctx));
     const anyOfUnion = z.union(options as [ZodType, ZodType, ...ZodType[]]);
-    baseSchema = hasExplicitType ? z.intersection(baseSchema, anyOfUnion) : anyOfUnion;
+    baseSchema = hasExplicitType ? allOf(baseSchema, anyOfUnion) : anyOfUnion;
   }
 
   // Handle oneOf - exclusive union (exactly one must match)
   if (schema.oneOf && Array.isArray(schema.oneOf)) {
     const options = schema.oneOf.map((s) => convertSchema(s, ctx));
     const oneOfUnion = z.xor(options as [ZodType, ZodType, ...ZodType[]]);
-    baseSchema = hasExplicitType ? z.intersection(baseSchema, oneOfUnion) : oneOfUnion;
+    baseSchema = hasExplicitType ? allOf(baseSchema, oneOfUnion) : oneOfUnion;
   }
 
   // Handle allOf - wrap base schema with intersection
@@ -838,7 +838,7 @@ function convertSchema(schema: JSONSchema.JSONSchema | boolean, ctx: ConversionC
       let result = hasExplicitType ? baseSchema : convertSchema(schema.allOf[0]!, ctx);
       const startIdx = hasExplicitType ? 0 : 1;
       for (let i = startIdx; i < schema.allOf.length; i++) {
-        result = z.intersection(result, convertSchema(schema.allOf[i]!, ctx));
+        result = allOf(result, convertSchema(schema.allOf[i]!, ctx));
       }
       baseSchema = result;
     }
@@ -929,11 +929,9 @@ export function fromJSONSchema(schema: JSONSchema.JSONSchema | boolean, params?:
   }
 
   const version = detectVersion(normalized, params?.defaultTarget);
-  const defs = (normalized.$defs || normalized.definitions || {}) as Record<string, JSONSchema.JSONSchema>;
 
   const ctx: ConversionContext = {
     version,
-    defs,
     refs: new Map(),
     processing: new Set(),
     rootSchema: normalized,

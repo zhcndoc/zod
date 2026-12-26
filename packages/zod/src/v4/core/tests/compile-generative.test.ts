@@ -145,9 +145,11 @@ function wrap(c: Ctx, inner: Gen): Gen {
       };
     case 2: {
       const dflt = inner.valid();
+      // an object default comes from a factory, whose value the runtime hands back as is rather than copying
+      const value = typeof dflt === "object" && dflt !== null ? () => dflt : dflt;
       return {
         ...inner,
-        schema: inner.schema.default(dflt as never),
+        schema: inner.schema.default(value as never),
         desc: `${inner.desc}.default`,
         valid: () => (c.rand() < 0.3 ? undefined : inner.valid()),
         island: false,
@@ -385,6 +387,14 @@ function describe(value: unknown): string {
   );
 }
 
+// a result's object nodes in walk order: the node itself when a second parse returned it too, null when rebuilt
+function references(x: unknown, y: unknown, out: unknown[] = []): unknown[] {
+  if (x === null || typeof x !== "object") return out;
+  out.push(x === y ? x : null);
+  if (x !== y) for (const k of Reflect.ownKeys(x)) references((x as any)[k], (y as any)?.[k], out);
+  return out;
+}
+
 // own-key order and undefined-valued-vs-absent keys, which toStrictEqual does not see
 function shape(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(shape);
@@ -429,6 +439,11 @@ function checkSeed(seed: number): void {
       if (a.value!.success) {
         expect(b.value!.data, `${label}: data`).toStrictEqual(a.value!.data);
         expect(shape(b.value!.data), `${label}: key order`).toEqual(shape(a.value!.data));
+        const [a2, b2] = [g.schema.safeParse(input), compiled.safeParse(input)];
+        if (a2.success && b2.success) {
+          const [r, c] = [references(a.value!.data, a2.data), references(b.value!.data, b2.data)];
+          expect(c.length === r.length && c.every((x, i) => x === r[i]), `${label}: references`).toBe(true);
+        }
       } else {
         expect(b.value!.error!.issues, `${label}: issues`).toEqual(a.value!.error!.issues);
       }
@@ -441,5 +456,52 @@ function checkSeed(seed: number): void {
       }
     }
     expect(() => compileFn(g.schema), `${g.desc}: compile refused`).not.toThrow();
+  }
+}
+
+test("validate agrees with safeParse on random schemas", async () => {
+  const failures: string[] = [];
+  for (let seed = 1; seed <= SEEDS; seed++) {
+    try {
+      await checkValidate(seed);
+    } catch (err) {
+      failures.push((err as Error).message.split("\n")[0]!);
+    }
+  }
+  expect(failures).toEqual([]);
+});
+
+async function checkValidate(seed: number): Promise<void> {
+  const c: Ctx = { rand: mulberry32(seed), calls: new Map(), nextCallback: 0 };
+  const g = gen(c, 3);
+  const compiled = compile(g.schema);
+  const corrupt = (n: number) => {
+    let v = g.valid();
+    for (let i = 0; i < n; i++) v = g.corrupt(v);
+    return v;
+  };
+  const inputs = [g.valid(), corrupt(1), corrupt(2), corrupt(3), corrupt(4), pick(c, JUNK)];
+  for (const input of inputs) {
+    const label = `seed ${seed} ${g.desc} input ${describe(input)}`;
+    c.calls.clear();
+    const full = attempt(() => g.schema.safeParse(input).success);
+    const fullCalls = new Map(c.calls);
+    const runs: [string, () => boolean][] = [
+      ["validate", () => z.validate(g.schema, input)],
+      ["compiled", () => z.validate(compiled, input)],
+    ];
+    for (const [name, run] of runs) {
+      c.calls.clear();
+      const v = attempt(run);
+      // a callback past the first failure never runs, so validate can answer where safeParse throws, never the reverse
+      if (v.threw) expect(full.threw, `${label} ${name}: throw`).toBe(v.threw);
+      // validate runs a callback no more often than safeParse; the compiled fast pass may run it once more before the re-parse
+      const bound = name === "compiled" ? 2 : 1;
+      for (const [id, n] of c.calls) {
+        expect(n, `${label} ${name}: callback ${id}`).toBeLessThanOrEqual(bound * (fullCalls.get(id) ?? 0));
+      }
+      if (!full.threw) expect(v.value, `${label} ${name}: verdict`).toBe(full.value);
+    }
+    if (!full.threw) expect(await z.validateAsync(g.schema, input), `${label} async`).toBe(full.value);
   }
 }

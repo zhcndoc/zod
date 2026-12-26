@@ -276,9 +276,9 @@ schema.parse(true);
 这是验证中尽可能简单的例子，有助于衡量*核心包体积* —— 即即使在简单用例中仍包含的代码。我们用 `rollup` 对比 Zod 3 和 Zod 4 打包结果。
 
 | 包名    | 打包体积（gzip） |
-|---------|------------------|
-| Zod 3   | `12.47kb`       |
-| Zod 4   | `5.36kb`        |
+|---------|--------------|
+| Zod 3   | `12.47kb`      |
+| Zod 4   | `5.36kb`       |
 
 Zod 4 中核心包约减少 57%（2.3 倍）。这很好，但还有更大的提升空间。
 
@@ -395,7 +395,6 @@ z.toLowerCase();
 z.toUpperCase();
 ```
 
-此更函数式 API 让打包工具更容易摇掉未使用 API。推荐绝大多数场景使用 `zod/v4`，但对包体积限制苛刻的项目应考虑 `zod/v4-mini`。
 
 这个更实用的 API 使得打包工具更容易去除你不使用的 API。虽然常规的 Zod 仍然推荐用于大多数用例，但任何对包大小有不寻常严格限制的项目都应该考虑使用 Zod Mini。
 
@@ -413,10 +412,10 @@ schema.parse(false);
 用 rollup 打包后的 gzip 体积是 `1.88kb`，相比 `zod@3` 核心包体积减少 85%（约 6.6 倍）。
 
 | 包名         | 打包体积（gzip） |
-|--------------|------------------|
-| Zod 3       | `12.47kb`       |
-| Zod 4 (regular)       | `5.36kb`        |
-| Zod 4 (mini)  | `1.88kb`        |
+|-----------|--------------|
+| Zod 3     |  `12.47kb`      |
+| Zod 4 (regular)     | `5.36kb`       |
+| Zod 4 (mini) | `1.88kb`       |
 
 更多信息请见专门的 [`zod/mini`](/packages/mini) 文档页。完整 API 细节混入现有文档，每当 API 有差异处代码块均含 `"Zod"` 和 `"Zod Mini"` 选项卡。
 
@@ -529,6 +528,7 @@ z.toJSONSchema(mySchema);
 //   },
 //   required: [ 'firstName', 'lastName', 'age' ]
 // }
+
 ```
 
 详见 [JSON Schema 文档](/json-schema) 了解如何定制生成的 JSON Schema。
@@ -696,6 +696,7 @@ z.email({ pattern: z.regexes.unicodeEmail });
 
 Zod 4 实现了 `z.templateLiteral()`。模板字面量类型是 TypeScript 类型系统里一个大的新功能，以前无法表示。
 
+
 ```ts
 const hello = z.templateLiteral(["hello, ", z.string()]);
 // 对应字符串模板类型：`hello, ${string}`
@@ -860,11 +861,8 @@ const MyResult = z.discriminatedUnion("status", [
 
 ```ts
 const httpCodes = z.literal([ 200, 201, 202, 204, 206, 207, 208, 226 ]);
-```
 
-Zod 3 版本写法：
-
-```ts
+// previously in Zod 3:
 const httpCodes = z.union([
   z.literal(200),
   z.literal(201),
@@ -922,9 +920,8 @@ z.number().overwrite(val => val ** 2).max(100);
 
 如果你在构建 Schema 库，请参考 Zod 和 Zod Mini 的实现，了解如何基于 `zod/v4/core` 构建。欢迎通过 GitHub 讨论或 [X](https://x.com/colinhacks)/[Bluesky](https://bsky.app/profile/colinhacks.com) 联系我以获取帮助或反馈。
 
-## 总结
 
-我计划发布多篇解释诸如 `zod/v4-mini` 之类重大功能设计思想的系列文章，届时会更新本节。
+## 总结
 
 我计划写一系列额外的帖子，解释一些主要功能（如 Zod Mini）背后的设计过程。随着这些帖子发布，我会更新这一部分。
 

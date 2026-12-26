@@ -23,10 +23,10 @@ Before you start working on a contribution, create an issue describing what you 
 
 The following steps will get you set up to contribute changes to this repo:
 
-Install [Nub](https://nubjs.com/docs) v0.8.3 first. Nub manages dependencies, runs scripts and TypeScript, and provisions the Node version in `.nvmrc`. The existing `pnpm-lock.yaml` is the lockfile format, not a requirement to install pnpm.
+请先安装 [Nub](https://nubjs.com/docs) v0.11.6。Nub 管理依赖、执行脚本和 TypeScript，并安装 `.nvmrc` 中指定的 Node 版本。现有的 `pnpm-lock.yaml` 采用 pnpm 的锁文件格式，无需额外安装 pnpm。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nubjs/nub/0ae8783f1f93763c56dfc827892cfb679e8a0a77/install.sh | bash -s -- 0.8.3
+curl -fsSL https://raw.githubusercontent.com/nubjs/nub/0ae8783f1f93763c56dfc827892cfb679e8a0a77/install.sh | bash -s -- 0.11.6
 ```
 
 Restart the shell after installation so Nub is on `PATH`.

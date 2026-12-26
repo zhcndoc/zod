@@ -6,7 +6,7 @@ v4 schemas 的 AOT 编译器。
 
 两个有意不重叠的入口：
 
-- `z.compile(schema)` — 返回一个克隆的 schema，其 `_zod.run` 运行 AOT 编译的快速路径，失败时回退到原始的 `_zod.run`。在调用时立即编译。原始 schema 不受影响。克隆对象是普通的 `ZodType` — `.parse`、`.safeParse`、`.refine`、`.extend`、交集、管道等都照常工作。注意，派生操作（`.refine`、`.extend`、`.optional`、`.meta`……）会构造**新的** schema，这些 schema 不会继承快速路径 — 应编译最终 schema，而不是中间 schema。永不抛出：对于编译器拒绝的 schema，会原样返回并继续使用运行时解析器，这与全局模式的行为一致。`z.compile(schema, { strict: true })` 会改为抛出拒绝错误，这也是 bench matrix 和 fuzzer 用于对 schema 进行分类的方式。
+- `z.compile(schema)` 会返回一个克隆的 schema，其 `_zod.run` 运行经提前编译的快速路径。若遇到验证失败，第二个编译函数会收集问题，并将验证失败的子项交回原运行时。调用时立即编译，保留原 schema。克隆结果是普通的 `ZodType`，`.parse`、`.safeParse`、`.refine`、`.extend`、交集、管道等照常可用。注意，派生操作（`.refine`、`.extend`、`.optional`、`.meta` 等）会构造 *新* schema，不会继承快速路径。因此应编译最终的 schema。编译器拒绝某个 schema 时，原样返回并继续使用运行时解析器，符合全局模式的既有行为。使用 `z.compile(schema, { strict: true })` 时改为抛出拒绝原因，供基准矩阵和模糊测试识别 schema。
 - `import "zod/compile"` — 安装一个全局后处理器，用一次性的延迟编译 shim 包装每个新构造的 schema。该功能由一个 subpath export 提供，其 backing module 在 `package.json` 中标记为 `sideEffects: true`。
 
 不存在无参数形式的 `z.compile()`。不同形状对应不同任务：显式的逐 schema 编译，以及项目范围的选择性启用。
@@ -17,16 +17,33 @@ v4 schemas 的 AOT 编译器。
 
 ## Failure model
 
-编译后的快速路径是一个 happy-path 验证器。它返回解析／转换后的输出，或一个 `INVALID` sentinel。在 `INVALID` 的情况下，包装器调用原始的 `_zod.run` 以生成规范的 `ZodError`。
+编译的快速路径处理顺利通过验证的输入，返回解析或转换后的结果，或返回 `INVALID` 哨兵值表示失败。它不处理失败的细节。
 
-`INVALID` 并非总是表示拒绝，因此 codegen 会跟踪 `definite` 标志；只有该标志仍有效时，`z.validate` 才会跳过解释器回退。有两类情况会清除此标志。任何提升的**用户回调**（refine、transform、自定义 predicate、catch value 或 lazy getter）都会通过 `addUserConstant` 清除该标志，因为回调可能抛出异常，而生成代码可能在执行回调之前就返回 `INVALID`；此时该拒绝不能证明解释器会拒绝输入，而不是抛出异常。之所以仍需保留该逻辑，是由于**检查链**：例如 `.min()` 产生的可继续 issue 不会结束解释器遍历，因此 `z.string().min(5).refine(boom)` 对 `"ab"` 会继续执行 refine 并抛出异常，而生成代码会在 `.min()` 失败时返回 `INVALID`。在不同子项之间，两边现在行为一致：#6544 让解释器也在首个失败处退出，因此仅靠兄弟项情况已不足以证明该标志必要。**runtime island**、**intersection**，以及自身编译不确定的**record key**也会直接清除此标志，原因相同，只是对象从回调变成了构造。最终保留下来的是不含回调的子集：类型、范围和格式检查、枚举、字面量、联合，以及对象、数组和元组成员；这正是类型守卫通常需要判断的结构。
+收到 `INVALID` 时，包装器调用该 schema 的 **收集器**，首次失败时编译并留存：
+
+- 它在编译代码中遍历每个数组上方的容器，将其他子项各作为一个 **单元**，沿用快速路径的代码生成方式进行检查。
+- 检查失败的单元交给运行时（用本次解析的上下文调用 `child._zod.run`），每个容器通过运行时的处理函数（`handlePropertyResult`、`handleArrayResult`）合并结果。
+- 如果单元提升了回调、正则表达式或校验器，就直接交给运行时，因为快速路径已经运行过一次。开销较小的单元会再检查一次。失败时会读取其输入属性三次，getter 或 Proxy 拦截器可以观察到这次额外的读取。
+- 对象自身带检查、catchall 或严格键，或者下方没有数组时，按单元处理。元组、联合、交集和记录也按单元处理。
+- 没有数组的 schema 不使用收集器，失败时仍在运行时执行整个解析。如果根节点的类型检查失败，或调用方传入 `abortEarly`，也一样。
+
+`INVALID` 不总是最终拒绝，因此代码生成会跟踪 `definite` 标记。只有该标记保留时，`z.validate` 才跳过解释执行回退。共有两类情况会清除此标记。第一类是任何提升的 **用户回调**，包括自定义校验、转换、自定义谓词、捕获值或延迟 getter，通过 `addUserConstant` 清除标记。用户回调可以抛出异常，而生成的代码可能在执行回调前返回 `INVALID`，因此无法断定解释器是否会直接拒绝。仍会出现差异的是 **检查链**。`.min()` 之类的可继续问题不会终止解释器的遍历，因此 `z.string().min(5).refine(boom)` 会在 `"ab"` 上运行自定义校验并抛出异常，而生成的代码会在 `.min()` 失败时返回 `INVALID`。在 _子项_ 之间，两者行为已经一致，#6544 为解释器引入了首次失败即退出。另一类是 **运行时子树** 和 **自身编译结果未能判定的记录键**，针对这些结构直接清除标记。**交集** 也会因下文所述理由清除它。保留标记的情况均不含回调，包括类型、范围、格式检查、枚举、字面量、联合以及对象、数组、元组的成员，也是类型守卫通常要处理的内容。
 
 transform 情况正是该标志存在的原因，而不是在生成代码中抛出异常：当 transform 返回一个 thenable 时，必须继续返回 `INVALID`，因为解释器自身的 union 会在那里继续尝试下一个分支，而不是向上传播该 thenable。`compile-differential` 对此进行了固定测试。
 
+交集的 `INVALID` 也可能对应解释器接受的输入。如果 `unrecognized_keys` 或记录的 `invalid_key` 问题只由一侧提出，解释器会丢弃该问题，并在结果无法合并时抛出异常。因而编译的交集可能拒绝在解释执行时会删除相应键后接受的输入。代码生成按子树用 `bails` 跟踪这种情况。下列结构遇到带该标记的子项返回 `INVALID` 时，会将这个 `INVALID` 传给回退解析：
+
+- 联合中除最后一项外的各个选项
+- 内部会为 `undefined` 填入值的可选项
+- 将缺失输入的验证失败转成 `undefined` 或截断结果的对象键或元组位置
+- 记录键的数字形式重试与宽松保留
+
+捕获会清除标记，因为快速路径拒绝时会在解释器中重新运行内部 schema。回调和运行时子树不会设置该标记。越过它们只会影响出现抛错回调时会抛出异常还是解析成功，因此含自定义校验、转换和捕获选项的联合仍可使用快速路径。
+
 后果：
 
-- 通过设计实现与未编译 Zod 100% 的错误一致性。快速路径永远不会生成错误；runtime 是 `ZodError` 的唯一来源。我们不维护第二套错误路径实现，这也是该设计优于 arktype 双重 `Allows` + `Apply` codegen 的主要原因。
-- 用户提供的 `.refine`／`.transform`／`.superRefine` 回调在无效输入上**最多执行两次**——一次在快速路径中，一次在运行时回退中。这与 Zod 现有的 Standard Schema 同步后异步行为一致。该上限会被强制执行，包括全局模式下每个嵌套 schema 都携带自身编译包装器的情况：当某个包装器回退时，它会标记 parse ctx，后续编译包装器会在本次解析的剩余过程中跳过快速路径。
+- 此设计保证错误与未编译的 Zod 完全一致。编译后的代码不会构建问题。每条问题都来自失败子项的运行时解析，并由运行时的处理函数合并。这避免维护两套错误路径，是采用此设计、未沿用 arktype 的 `Allows` 和 `Apply` 双重代码生成的主要原因。
+- 无效输入上的用户 `.refine`、`.transform` 或 `.superRefine` 回调 **最多运行两次**，在快速路径和运行时各运行一次。这与 Zod 现有的 Standard Schema 同步后异步行为一致。即使全局模式下各嵌套 schema 都有自己的编译包装器，该限制也会生效。将子项交回运行时之前标记解析上下文，下游的编译包装器会在当前解析剩余阶段跳过快速路径。仍有两种例外。`z.lazy()` 或运行时子树会使用新的上下文执行其子项，因此全局模式下，该处失败的子项仍可能运行三次回调。如果 `.catch()` 已在快速路径中恢复，它的内部 schema 已分别在编译和运行时各执行过一次，另一个子项失败时会第三次执行。
 - 成功路径上的*值*一致性由编译器负责，并通过与 runtime 的差分测试进行验证（包括键顺序、值为 `undefined` 的键与缺失键、数组空洞、冻结状态，以及 NaN／-0——此外每个 fixture 还会断言快速路径确实生成了该值，而不是静默回退）。这并非免费；必须针对每种 schema 类型和每项检查逐一实现。
 - 任何快速路径无法精确建模的内容，都会在 codegen 时抛出 `ZodCompileUnsupportedError`。如果未设置 `strict`，`compile()` 会吸收该错误并返回未编译的 schema——不存在静默失效、始终回退的快速路径，也不会有普通 `Error` 逃逸；`new Function` 失败（代码生成错误、CSP 拒绝）也会被转换成同一种类型。容器会将不支持的子项隔离；联合不会这样做（错误拒绝的分支会破坏匹配语义），并且 `z.xor` 出于相同原因始终回退。自定义 `when` 门控检查、NaN／Invalid-Date 比较边界，以及 `__proto__` 形状／record 键也会强制回退。
 - 字符串格式通过一个**允许列表**进行分类，该列表包含其 `def.pattern` 即为完整检查的格式，而不是根据是否存在 pattern 来判断。有些格式只声明了形状模式，还会单独验证其余内容——`credit_card`（Luhn 校验）、`iban`（mod-97 校验和）、`base64`、`base64url`、`jwt`、`ipv6`、`cidrv6`、`url`——这些格式会改为提升 runtime validator。自定义格式会编译 `def.fn`，也就是 runtime 自身调用的 predicate，而不是信任其生成所依据的 pattern。既不在任何一个列表中的格式会失去快速路径，而不会被编译成一个可能比 runtime 接受更多内容的正则表达式。
@@ -56,7 +73,7 @@ transform 情况正是该标志存在的原因，而不是在生成代码中抛�
 
 当编译器生成的 check 逻辑也存在于 `util.*` 或 runtime parser 中时，应通过 `addConstant(ctx, fn)` 提升 runtime 函数，并生成调用。这样只有一个事实来源；未来的修复会自动传播；同时消除 fix(v4) 提交不断产生的静默偏移类 bug。
 
-已经完成：用于 `multipleOf` 的 `util.floatSafeRemainder`、用于 default 克隆的 `util.shallowClone`、`parseValidURL`、`isValidBase64`、`isValidBase64URL`、`isValidJWT`、字符串格式的提升正则 pattern，以及提升的用户 `.refine`／`.transform`／`.overwrite` 函数。
+已实现的项目包括：用于 `multipleOf` 的 `util.floatSafeRemainder`、读取默认值的定义自身的 `defaultValue` getter（与运行时一致，只读取一次，并内联原始类型常量默认值）、`parseValidURL`、`isValidBase64`、`isValidBase64URL`、`isValidJWT`、提升后的字符串格式正则，以及提升后的用户 `.refine`、`.transform` 和 `.overwrite` 函数。
 
 只有当操作是 1–3 个字节码的语言原生操作时才内联（`typeof`、`===`、`Array.isArray`、`instanceof`、基本比较、属性访问）。将 `typeof x === "string"` 包装在 util 调用中只会更差。
 
@@ -70,26 +87,34 @@ transform 情况正是该标志存在的原因，而不是在生成代码中抛�
 
 ## Non-goals
 
-- **每个节点使用两套编译 codegen（arktype 风格的 `Allows` + `Apply`）。** 不采用；参见 [为什么不值得编译失败路径](#why-the-failure-path-is-not-worth-compiling)。runtime-fallback 模型无需承担并行错误路径 codegen 的维护成本，就能实现错误一致性。
+- **每个节点生成两种编译代码（arktype 的 `Allows` 和 `Apply` 模式）。** 未采用，参见[失败路径](#the-failure-path)。回退到运行时仍可保证错误一致，也免去了维护另一套错误路径代码生成的成本。
 - **返回函数而不是 schema。** 曾考虑过。返回 schema 可以保留链式调用和组合能力，通过现有的 `safeParse → _zod.run` 路径与 Standard Schema 集成，并且能够透明地暴露快速路径，而无需并行的 API surface。
 - **原地修改输入 schema。** 曾考虑过。克隆可以避免库代码接收用户 schema 作为输入时产生令人意外的修改风险。
 - **公开 `globalConfig.postProcessor`。** 这是内部实现细节。不将其作为公共 config surface 的一部分进行记录。如果将来有多个消费者需要注册钩子，这里应变成 registry，而不是单个 slot。
 
-## Why the failure path is not worth compiling
+<a id="the-failure-path"></a>
 
-Apply-mode codegen 会替代失败解析回退到的 runtime 遍历。该遍历只占失败 `safeParse` 的 1.4–9.5%；另外 90–99% 的时间用于生成错误。
+## 失败路径
 
-| case | walk | `finalizeIssue` | `new ZodError` | total | walk share |
-| --- | --- | --- | --- | --- | --- |
-| `z.string()` invalid | 13ns | 136ns | 777ns | 926ns | 1.4% |
-| 5-key object, one bad key | 69ns | 198ns | 680ns | 947ns | 7.3% |
-| nested 3-deep | 75ns | 212ns | 2181ns | 2468ns | 3.0% |
-| array of 20, one bad element | 71ns | 174ns | 2242ns | 2487ns | 2.9% |
-| 243-leaf object | 2434ns | 12043ns | 11233ns | 25709ns | 9.5% |
+过去，编译后解析失败要用运行时重新遍历整个输入。对于集合较多的输入，遍历是主要开销，例如占 ArkType 的 `items` 输入上失败的 `safeParse` 调用耗时约 65%。收集器在有收益的位置替换这一步。
 
-低于 10%，却要为每个 generator 增加第二种生成模式，并使每个 schema 的生成代码增加一倍。失败路径性能的关键在于错误构造，而不是编译器——而且当 issue 数量超过几个后，解析其消息的成本会超过构造错误本身。
+对 ArkType 的无效输入，以 `main` 分支的 e328b699 提交为基准测量（Node 24，至少 8 个交错运行的进程）：
 
-唯一的例外是自身就很昂贵的提升 validator：`z.url()` 会在快速路径中运行 `new URL()`，并在回退时再次运行；对于无效输入来说，第二次运行是可见的——一次性测量中相对于 runtime 为 0.57x，这是 run-twice 上限产生代价的唯一场景。代价来自 validator 本身，而不是遍历，因此不会改变上述结论；它说明应该缓存快速路径对某个输入的判断结果，而不是编译失败路径。
+| 输入 | `safeParse().error.issues` | `safeParse().issues` |
+| --- | --- | --- |
+| items：100 个对象，1 个无效 | 4,753 → 2,373 ns | 3,685 → 1,341 ns |
+| product：16 个问题 | 12.6 → 12.3 µs | 11.0 → 10.8 µs |
+| moltar：没有数组，也没有收集器 | 1,426 → 1,432 ns | 502 → 499 ns |
+| patterns：在 1 万字符的字符串上运行正则 | 61.1 → 61.1 µs | 59.5 → 59.8 µs |
+
+快速路径生成的代码逐字节一致，有效输入的解析耗时无变化。Schema 首次失败时会编译一次收集器：`items` 用时 31 µs，`product` 用时 363 µs。
+
+设计依据如下：
+
+- **独立的收集函数。** 将失败分支放入快速路径会让 `moltar` 的解析器超过 V8 的 460 字节内联上限，有效输入的解析从 12 ns 增至 25 ns。某一进程运行过这些分支后，V8 会保留它们，使有效的 `items` 输入从 563 ns 增至 702 ns。拆成独立函数可以避免两种开销。ArkType 的 `Allows` 和 `Apply` 也分开遍历。
+- **需要调用外部逻辑的单元直接交给运行时。** 编译代码不会生成问题，因此失败的单元总会在运行时再次执行。如果收集器再执行回调、正则或校验器，就会出现第三次调用。所以 `patterns` 用例的耗时不变，失败的正则仍只运行两次。
+- **仅遍历数组上方的容器。** 通过运行时处理函数合并一个键，比运行时遍历小对象的开销更大，失败叶子节点的运行时开销也相同。`product` 的时间花在 16 个失败叶子和 6 次 URL 检查上。有 100 个对象且只有 1 个失败的数组则可以跳过其余 99 个元素的运行时遍历。
+- **问题仍由运行时生成。** 若在编译代码中构建问题，每种检查都会多一条错误路径，预计为使用编译器的项目增加 2.5–4.5 KB gzip 体积。失败的解析在遍历后还要汇总问题并构建错误，代码生成省不掉这些工作。
 
 ## Runtime islands
 

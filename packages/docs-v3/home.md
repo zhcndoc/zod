@@ -191,7 +191,7 @@ Zod 的设计目标是尽可能方便开发者使用。其目标是消除重复�
       <a href="https://trigger.dev/?utm_source=zod">
         <picture height="80px">
           <source media="(prefers-color-scheme: dark)" srcset="https://trigger.dev/assets/triggerdev-lockup--light.svg">
-        <img alt="Trigger.dev 标志" height="80px" src="https://trigger.dev/assets/triggerdev-lockup--dark.svg">
+          <img alt="Trigger.dev 标志" height="80px" src="https://trigger.dev/assets/triggerdev-lockup--dark.svg">
         </picture>
       </a>
       <br  />
@@ -305,6 +305,11 @@ Zod 的设计目标是尽可能方便开发者使用。其目标是消除重复�
 <table align="center" style="justify-content: center;align-items: center;display: flex;">
   <tr>
     <td align="center">
+      <a href="https://www.code4japan.org/?utm_source=zod">
+        <img src="https://zod.dev/sponsors/code-for-japan.png" height="40px;" alt="Code for Japan 标志" />
+      </a>
+    </td>
+    <td align="center">
       <a href="https://www.route4me.com/">
         <img src="https://avatars.githubusercontent.com/u/7936820?s=200&v=4" height="40px;" alt="route4me logo" />
       </a>
@@ -322,11 +327,6 @@ Zod 的设计目标是尽可能方便开发者使用。其目标是消除重复�
     <td align="center">
       <a href="https://n8n.io/?utm_source=zod">
         <img src="https://avatars.githubusercontent.com/u/104988782?s=200&v=4" height="40px;" alt="n8n logo" />
-      </a>
-    </td>
-    <td align="center">
-      <a href="https://www.code4japan.org/?utm_source=zod">
-        <img src="https://avatars.githubusercontent.com/u/5137738?s=200&v=4" height="40px;" alt="Code for Japan logo" />
       </a>
     </td>
   </tr>
@@ -827,7 +827,7 @@ ip.parse("84d5:51a0:9114:1855:4cfa:f2d7:1f12:7003"); // pass
 ip.parse("84d5:51a0:9114:1855:4cfa:f2d7:1f12:192.168.1.1"); // pass
 
 ip.parse("256.1.1.1"); // fail
-ip.parse("84d5:51a0:9114:1855:4cfa:f2d7:1f12:7003"); // fail
+ip.parse("84d5:51a0:9114:gggg:4cfa:f2d7:1f12:7003"); // fail
 ```
 
 你还可以设置 IP `version`。
@@ -2873,7 +2873,7 @@ const A = t.type({
 });
 
 const B = t.partial({
-  bar: t.number(),
+  bar: t.number,
 });
 
 const C = t.intersection([A, B]);

@@ -338,7 +338,7 @@ async function loadLocale(locale: string) {
 await loadLocale("fr");
 ```
 
-所有语言包也通过 `z.locales` 导出。Rollup 和 Webpack 会将其 tree-shake 到实际使用的语言包；esbuild（[evanw/esbuild#1420](https://github.com/evanw/esbuild/issues/1420)）和 Turbopack 则不会。
+所有语言环境也通过 `z.locales` 导出。Rollup 和 Webpack 通过 tree-shaking 仅保留你使用的语言环境。esbuild（[evanw/esbuild#1420](https://github.com/evanw/esbuild/issues/1420)）和 Turbopack 会保留所有导出。
 
 使用你自己的翻译函数时，`error` 参数会在 `.parse()` 期间调用，而不是在构造模式时调用——只定义一次的模式会在每次解析时获取当前语言。要在渲染时进行翻译，请直接翻译 issue：`code` 是键，而 issue 的其他属性是插值值。
 

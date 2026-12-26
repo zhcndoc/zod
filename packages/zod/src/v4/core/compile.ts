@@ -5,6 +5,8 @@ import { Doc } from "./doc.js";
 import { isBackEdge, isRecursiveSchema } from "./memoizer.js";
 import * as regexes from "./regexes.js";
 import {
+  handleArrayResult,
+  handlePropertyResult,
   isValidBase64,
   isValidBase64URL,
   isValidCIDRv6,
@@ -39,7 +41,15 @@ type CompiledFn<T> = ((input: unknown) => T | INVALID) & {
   code?: string | undefined;
   /** False when this function's INVALID does not strictly mean "the runtime would reject". */
   definite?: boolean | undefined;
+  /** True when this function's INVALID can be a bail-out for input the runtime accepts or throws on. */
+  bails?: boolean | undefined;
 };
+
+/** Run after the fast path rejects: the payload the runtime would produce, or INVALID to hand the whole parse to the runtime. */
+type Collector = (input: unknown, ctx: ParseContextInternal) => ParsePayload | INVALID;
+
+/** A clone's collector, compiled on first use; `keep` holds a failed payload for the clone's run to return. */
+type Collect = (input: unknown, ctx: ParseContextInternal, keep?: boolean) => ParsePayload | INVALID;
 
 /** Raised when the schema contains async refinements or transforms. Surfaces only under `compile(schema, { strict: true })`. */
 export class ZodCompileAsyncError extends Error {
@@ -72,6 +82,12 @@ interface CompileContext {
   varCounter: number;
   /** Cleared when a construct can return INVALID for something the interpreter throws on, so `validate` keeps its fallback. */
   definite: boolean;
+  /** Set once the subtree can return INVALID for input the interpreter accepts or throws on, which a construct reading INVALID as a miss must pass up instead. */
+  bails: boolean;
+  /** Set once the subtree hoists a callback, a regex or a validator: a check too costly to run a third time. */
+  costly?: boolean | undefined;
+  /** Set once the walk meets a schema that may run its own compiled wrapper, which a runtime run must flag to skip. */
+  wrapped?: boolean | undefined;
 }
 
 // Union of all check types we support in AOT compilation
@@ -126,7 +142,7 @@ export interface CompileOptions {
 export function compile<T extends SomeType>(schema: T, options?: CompileOptions): T {
   try {
     const parser = compileFn(schema);
-    const clone = withParser(schema, parser);
+    const clone = installParser(schema, parser, collectsAt(schema));
     // withParser leaves the parser as its own validator; the generated assert-only variant is better when we have one
     clone._zod.bag.validator = compileValidator(schema, parser as CompiledFn<unknown>);
     return clone;
@@ -149,6 +165,15 @@ export function compile<T extends SomeType>(schema: T, options?: CompileOptions)
  * a parser where `new Function` is unavailable.
  */
 export function withParser<T extends SomeType>(schema: T, parser: (input: unknown) => core.output<T> | INVALID): T {
+  return installParser(schema, parser, false);
+}
+
+// `collects`: the schema has a collector, which a rejection runs rather than the whole runtime
+function installParser<T extends SomeType>(
+  schema: T,
+  parser: (input: unknown) => core.output<T> | INVALID,
+  collects: boolean
+): T {
   // generated code never receives the parse context, so only the runtime can close a reference cycle; compileFn refuses these too
   if (isRecursiveSchema(schema as any)) {
     throw new ZodCompileUnsupportedError("a schema whose subtree contains a reference cycle");
@@ -161,8 +186,32 @@ export function withParser<T extends SomeType>(schema: T, parser: (input: unknow
   };
   const originalRun = liveRun.__originalRun ?? liveRun;
 
+  // compiled on the first rejection, so a schema that never fails never builds one
+  let collector: Collector | null | undefined = collects ? undefined : null;
+  // a failed payload the clone's own `parse`/`safeParse` collected, kept for the run they call next to return as is
+  let handoff: { input: unknown; payload: ParsePayload } | undefined;
+  const collect: Collect = (input, ctx, keep) => {
+    if (collector === undefined) {
+      try {
+        collector = compileCollector(schema) ?? null;
+      } catch {
+        collector = null;
+      }
+    }
+    // abortEarly stops at the first aborting issue, which the collector walks past
+    if (collector === null || ctx.abortEarly) return INVALID;
+    const p = collector(input, ctx);
+    if (keep && p !== INVALID && p.issues.length) handoff = { input, payload: p };
+    return p;
+  };
+
   // Delegate to the *original* schema's run on bypass/fallback, not the clone's. The original closed over its own `inst` at construction time, and issue payloads use that reference to derive things like the class name for `z.instanceof(Test)`; calling the clone's freshly-initialized run would push issues with `inst === clone` and diverge from the original schema's error messages.
   const wrapped = (payload: ParsePayload, ctx: ParseContextInternal): any => {
+    if (handoff !== undefined) {
+      const h = handoff;
+      handoff = undefined;
+      if (h.input === payload.value) return absorbPayload(payload, h.payload);
+    }
     if (
       ctx?.async ||
       ctx?.direction === "backward" ||
@@ -182,6 +231,8 @@ export function withParser<T extends SomeType>(schema: T, parser: (input: unknow
       payload.value = out;
       return payload;
     }
+    const p = collect(payload.value, ctx ?? ({ async: false } as ParseContextInternal));
+    if (p !== INVALID) return absorbPayload(payload, p);
     // Mark this parse as runtime-driven: under global mode every nested schema carries its own compiled wrapper, and without the flag the parent's runtime fallback re-enters each child's fast path, running user callbacks a third time on invalid input.
     if (ctx) (ctx as Record<symbol, unknown>)[FALLBACK_FLAG] = true;
     return originalRun(payload, ctx);
@@ -194,38 +245,72 @@ export function withParser<T extends SomeType>(schema: T, parser: (input: unknow
   clone._zod.run = wrapped;
 
   // The fast parse/safeParse closures fall back through the source schema's methods. If the source is shim- or wrapper-managed, those methods route into a compiled run and would execute user callbacks a third time on invalid input — the plain method → wrapper path is exactly 2x, so skip.
-  if (!liveRun.__originalRun) installCompiledUserMethods(clone, schema, parser as CompiledFn<core.output<T>>);
+  if (!liveRun.__originalRun) {
+    installCompiledUserMethods(clone, schema, parser as CompiledFn<core.output<T>>, collects ? collect : undefined);
+  }
 
   return clone;
+}
+
+function absorbPayload(payload: ParsePayload, p: ParsePayload): ParsePayload {
+  for (const iss of p.issues) payload.issues.push(iss);
+  payload.value = p.value;
+  return payload;
+}
+
+// the result of a rejected input: the collector's payload, through the clone's own method when it has issues, or else the whole runtime's
+function rejected(
+  target: unknown,
+  data: unknown,
+  params: { abortEarly?: boolean } | undefined,
+  collect: Collect,
+  original: (data: unknown, params: unknown) => unknown,
+  own: (data: unknown, params: unknown) => unknown,
+  result: boolean
+): unknown {
+  // built as `safeParse` builds it, so the runtime sees one context shape
+  const ctx = (params ? { ...params, async: false } : { async: false }) as ParseContextInternal;
+  const p = collect(data, ctx, true);
+  if (p === INVALID) return original(data, params);
+  if (p.issues.length) return own.call(target, data, params);
+  return result ? { success: true, data: p.value } : p.value;
 }
 
 function installCompiledUserMethods<T extends SomeType>(
   target: T,
   source: T,
-  parser: CompiledFn<core.output<T>>
+  parser: CompiledFn<core.output<T>>,
+  collect: Collect | undefined
 ): void {
   const targetAny = target as any;
   const sourceAny = source as any;
 
   if (typeof sourceAny.safeParse === "function") {
     const originalSafeParse = sourceAny.safeParse;
-    targetAny.safeParse = (data: unknown, params?: unknown) => {
+    // the clone's own method builds the result through its compiled run, which returns the handed-off payload
+    const ownSafeParse = targetAny.safeParse;
+    targetAny.safeParse = (data: unknown, params?: { abortEarly?: boolean }) => {
       const out = parser(data);
       if (out !== INVALID) {
         return { success: true, data: out };
       }
-      return originalSafeParse(data, params);
+      return collect
+        ? rejected(target, data, params, collect, originalSafeParse, ownSafeParse, true)
+        : originalSafeParse(data, params);
     };
   }
 
   if (typeof sourceAny.parse === "function") {
     const originalParse = sourceAny.parse;
-    targetAny.parse = (data: unknown, params?: unknown) => {
+    const ownParse = targetAny.parse;
+    targetAny.parse = (data: unknown, params?: { abortEarly?: boolean }) => {
       const out = parser(data);
       if (out !== INVALID) {
         return out;
       }
-      return originalParse(data, params);
+      return collect
+        ? rejected(target, data, params, collect, originalParse, ownParse, false)
+        : originalParse(data, params);
     };
   }
 }
@@ -249,6 +334,7 @@ export function compileFn<T extends SomeType>(schema: T, options?: CompileFnOpti
     constantCounter: 0,
     varCounter: 0,
     definite: true,
+    bails: false,
   };
 
   const doc = new Doc(["input"]);
@@ -281,10 +367,244 @@ export function compileFn<T extends SomeType>(schema: T, options?: CompileFnOpti
     fn.code = fullCode;
   }
   fn.definite = ctx.definite;
+  if (ctx.bails) fn.bails = true;
   return fn;
 }
 
+/** @internal Generate the function a rejected compiled parse runs instead of the whole runtime, or undefined when its root holds no array. */
+export function compileCollector(schema: SomeType): Collector | undefined {
+  if (!collectsAt(schema)) return undefined;
+  const ctx: CompileContext = {
+    constants: new Map(),
+    constantCounter: 0,
+    varCounter: 0,
+    definite: true,
+    bails: false,
+  };
+  const doc = new Doc(["input", "ctx"]);
+  // a root that fails its own type check has nothing to merge, so the whole parse goes to the runtime
+  generateCollect(doc, ctx, schema, "input", "return INVALID;", (p) => `return ${p};`);
+  // the flag adds a key to the parse context, and a second context shape slows every runtime parse that reads one
+  if (!ctx.wrapped) {
+    for (const [name, v] of ctx.constants) {
+      if (v === runChild) ctx.constants.set(name, runUnflagged);
+    }
+  }
+  const F = Function;
+  const factory = new F("INVALID", ...ctx.constants.keys(), `return (input, ctx) => {\n${doc.content.join("\n")}\n}`);
+  return factory(INVALID, ...ctx.constants.values()) as Collector;
+}
+
+// pure helpers a check may call and still be cheap to run again
+const CHEAP: Set<unknown> = new Set([
+  util.codePointLength,
+  util.floatSafeRemainder,
+  util.isPlainObject,
+  util.toPropertyKey,
+  Object.prototype.propertyIsEnumerable,
+]);
+
+/** Whether the collector walks into `schema` rather than checking it as a unit: a container whose issues are its children's, holding an array below it. */
+function collectsAt(schema: SomeType): boolean {
+  const def = schema._zod.def as {
+    type: string;
+    checks?: unknown[];
+    catchall?: SomeType;
+    shape?: Record<PropertyKey, SomeType>;
+    innerType?: SomeType;
+  };
+  if (def.checks?.length) return false;
+  switch (def.type) {
+    case "array":
+      return true;
+    case "object": {
+      if (def.catchall) return false;
+      const keys = Reflect.ownKeys(def.shape!);
+      return !keys.includes("__proto__") && keys.some((k) => collectsAt(def.shape![k as string]!));
+    }
+    case "nullable":
+      return collectsAt(def.innerType!);
+    case "optional":
+      return (isExactOptional(schema) || def.innerType!._zod.optin !== "defaulted") && collectsAt(def.innerType!);
+    default:
+      return false;
+  }
+}
+
+/** Writes the walk of a container `collectsAt` accepts: its own type check failing runs `fail`, and the payload it builds goes to `failWith`. */
+function generateCollect(
+  doc: Doc,
+  ctx: CompileContext,
+  schema: SomeType,
+  accessor: string,
+  fail: string,
+  failWith: (payload: string) => string
+): void {
+  const def = schema._zod.def as {
+    type: string;
+    shape: Record<PropertyKey, SomeType>;
+    element: SomeType;
+    innerType: SomeType;
+  };
+  if ((schema._zod.run as { __originalRun?: unknown }).__originalRun) ctx.wrapped = true;
+  switch (def.type) {
+    case "nullable":
+    case "optional": {
+      // both hand any other value to the inner as is
+      const passed = def.type === "nullable" ? "null" : isExactOptional(schema) ? null : "undefined";
+      if (passed) doc.write(`if (${accessor} === ${passed}) ${failWith(`{ value: ${accessor}, issues: [] }`)}`);
+      generateCollect(doc, ctx, def.innerType, accessor, fail, failWith);
+      return;
+    }
+    case "object": {
+      doc.write(objectGuard(accessor).replace("return INVALID;", () => fail));
+      const keys = Reflect.ownKeys(def.shape) as (string | symbol)[];
+      const meta = addConstant(ctx, { keys, shape: def.shape } satisfies ObjectMeta);
+      const merge = addConstant(ctx, propertyResult);
+      const fin = newVar(ctx);
+      doc.write(`const ${fin} = { value: {}, issues: [] };`);
+      keys.forEach((key, i) => {
+        const kx = typeof key === "symbol" ? addConstant(ctx, key) : util.esc(key);
+        const value = newVar(ctx);
+        const r = newVar(ctx);
+        doc.write(`const ${value} = ${accessor}[${kx}];`);
+        doc.write(`let ${r};`);
+        // an absent key runs on undefined, and the runtime's handler decides what its issues mean
+        const presence = requiresPresenceCheck(def.shape[key]!) ? `if (!(${kx} in ${accessor})) return INVALID;` : "";
+        const out = collectsAt(def.shape[key]!) ? "undefined" : newVar(ctx);
+        if (out !== "undefined") doc.write(`let ${out};`);
+        collectChild(doc, ctx, def.shape[key]!, value, (p) => `${r} = ${p};`, out, presence);
+        // merged as soon as it ran, as the runtime does, so the presence check sees the input as it is then
+        doc.write(`${merge}(${meta}, ${i}, ${fin}, ${accessor}, ${r}, ${out});`);
+      });
+      doc.write(failWith(fin));
+      return;
+    }
+    case "array": {
+      doc.write(`if (!Array.isArray(${accessor})) ${fail}`);
+      const out = newVar(ctx);
+      const fin = newVar(ctx);
+      const i = newVar(ctx);
+      const merge = addConstant(ctx, arrayResult);
+      doc.write(`const ${out} = new Array(${accessor}.length);`);
+      doc.write(`let ${fin};`);
+      doc.write(`for (let ${i} = 0; ${i} < ${accessor}.length; ${i}++) {`);
+      doc.indented((d) => {
+        const value = newVar(ctx);
+        d.write(`const ${value} = ${accessor}[${i}];`);
+        collectChild(
+          d,
+          ctx,
+          def.element,
+          value,
+          (p) => `${fin} = ${merge}(${fin}, ${out}, ${i}, ${p});`,
+          `${out}[${i}]`
+        );
+      });
+      doc.write(`}`);
+      doc.write(failWith(`${fin} ?? { value: ${out}, issues: [] }`));
+      return;
+    }
+  }
+}
+
+/** Writes one child of a walked container: a walked child records its payload, any other stores its output in `target` or, failing, records its runtime run. */
+function collectChild(
+  doc: Doc,
+  ctx: CompileContext,
+  child: SomeType,
+  value: string,
+  record: (payload: string) => string,
+  target: string,
+  presence = ""
+): void {
+  const rerun = record(`${addConstant(ctx, runChild)}(${addConstant(ctx, child)}, ${value}, ctx)`);
+  if (collectsAt(child)) {
+    const label = `l${ctx.varCounter++}`;
+    doc.write(`${label}: {`);
+    doc.indented((d) =>
+      generateCollect(d, ctx, child, value, `{ ${rerun} break ${label}; }`, (p) => `{ ${record(p)} break ${label}; }`)
+    );
+    doc.write(`}`);
+    return;
+  }
+  const undo = mark(doc, ctx);
+  const outerCostly = ctx.costly;
+  ctx.costly = false;
+  const start = doc.content.length;
+  if (presence) doc.write(presence);
+  doc.write(`${target} = ${compileChild(doc, ctx, child, value)};`);
+  // a callback, regex or validator already ran in the fast path, and checking it here before the runtime would run it a third time
+  if (ctx.costly) {
+    undo();
+    doc.write(rerun);
+  } else {
+    catchFailures(doc, start, newVar(ctx), rerun);
+  }
+  ctx.costly = outerCostly;
+}
+
+/** Returns a function that discards everything generated since, so a subtree can be written another way. */
+function mark(doc: Doc, ctx: CompileContext): () => void {
+  const contentLen = doc.content.length;
+  const constantCount = ctx.constants.size;
+  const { constantCounter, varCounter, bails } = ctx;
+  return () => {
+    doc.content.length = contentLen;
+    for (const k of Array.from(ctx.constants.keys()).slice(constantCount)) ctx.constants.delete(k);
+    ctx.constantCounter = constantCounter;
+    ctx.varCounter = varCounter;
+    ctx.bails = bails;
+  };
+}
+
+// shared by every child the walk accepted, whose payload no handler writes to
+const NO_ISSUES: never[] = [];
+
+// Runs one child on the runtime, as its container would.
+function runChild(schema: SomeType, value: unknown, ctx: ParseContextInternal): ParsePayload {
+  // the fast path already ran every compiled wrapper the runtime meets from here
+  (ctx as Record<symbol, unknown>)[FALLBACK_FLAG] = true;
+  return runUnflagged(schema, value, ctx);
+}
+
+function runUnflagged(schema: SomeType, value: unknown, ctx: ParseContextInternal): ParsePayload {
+  const r = (schema._zod.run as (p: ParsePayload, c: ParseContextInternal) => ParsePayload | Promise<ParsePayload>)(
+    { value, issues: [] },
+    ctx
+  );
+  if (r instanceof Promise) throw new $ZodAsyncError();
+  return r;
+}
+
+interface ObjectMeta {
+  keys: (string | symbol)[];
+  shape: Record<PropertyKey, SomeType>;
+}
+
+// the runtime object's merge of one key: the runtime's payload where the key went to it, the compiled output otherwise
+function propertyResult(
+  meta: ObjectMeta,
+  i: number,
+  final: ParsePayload,
+  input: Record<PropertyKey, unknown>,
+  r: ParsePayload | undefined,
+  out: unknown
+): void {
+  const key = meta.keys[i]!;
+  const el = meta.shape[key]!._zod;
+  handlePropertyResult(r ?? { value: out, issues: NO_ISSUES }, final, key, input, el.optin, el.optout);
+}
+
+// the runtime array's merge for one element that went to the runtime; the compiled output holds the rest
+function arrayResult(fin: ParsePayload | undefined, out: unknown[], i: number, r: ParsePayload): ParsePayload {
+  fin ??= { value: out, issues: [] };
+  handleArrayResult(r, fin as ParsePayload<unknown[]>, i);
+  return fin;
+}
+
 function addConstant(ctx: CompileContext, value: unknown): string {
+  if (typeof value === "function" ? !CHEAP.has(value) : value instanceof RegExp) ctx.costly = true;
   // Check if we already have this constant
   for (const [name, v] of ctx.constants) {
     if (v === value) return name;
@@ -302,6 +622,16 @@ function addUserConstant(ctx: CompileContext, fn: unknown): string {
 
 function newVar(ctx: CompileContext): string {
   return `v${ctx.varCounter++}`;
+}
+
+/** Runs `gen` with `bails` cleared and reports whether that subtree set it, folding the answer back in since a consumer that passes the rejection up bails too. */
+function trackBails(ctx: CompileContext, gen: () => void): boolean {
+  const outer = ctx.bails;
+  ctx.bails = false;
+  gen();
+  const bails = ctx.bails;
+  ctx.bails = outer || bails;
+  return bails;
 }
 
 // Runs a child schema as a black box: its value, or INVALID for a failure or an async run.
@@ -336,28 +666,37 @@ function compileChild(
   accessor: string,
   needsValue = true
 ): string | null {
-  const contentLen = doc.content.length;
-  const constantCount = ctx.constants.size;
-  const constantCounter = ctx.constantCounter;
-  const varCounter = ctx.varCounter;
+  const undo = mark(doc, ctx);
   try {
     return generateCheck(doc, ctx, schema, accessor, needsValue);
   } catch (err) {
     if (!(err instanceof ZodCompileUnsupportedError) || !err.islandable) throw err;
-    doc.content.length = contentLen;
-    if (ctx.constants.size > constantCount) {
-      const trailing = Array.from(ctx.constants.keys()).slice(constantCount);
-      for (const k of trailing) ctx.constants.delete(k);
-    }
-    ctx.constantCounter = constantCounter;
-    ctx.varCounter = varCounter;
+    // an island answers exactly, so the abandoned attempt's bail-out no longer applies
+    undo();
     return emitRuntimeIsland(doc, ctx, schema, accessor);
   }
+}
+
+// a failure, skipping JSON string literals, the only form user text takes in generated code (util.esc)
+const FAILURE = /("(?:[^"\\]|\\.)*")|return INVALID;/g;
+
+/** Makes each failure in the lines written since `start` run `onFail` and leave a block labelled after `name`. */
+function catchFailures(doc: Doc, start: number, name: string, onFail: string): void {
+  // generated code nests no function, so every failure in these lines is the subtree's own
+  const lines = doc.content.splice(start);
+  doc.write(`L${name}: {`);
+  for (const line of lines)
+    doc.content.push(
+      `  ${line.replace(FAILURE, (_, str?: string) => str ?? `{ ${`${onFail} break L${name};`.trimStart()} }`)}`
+    );
+  doc.write(`}`);
 }
 
 function emitRuntimeIsland(doc: Doc, ctx: CompileContext, schema: SomeType, accessor: string): string {
   // an islanded child answers INVALID for an async run too, which the interpreter throws for
   ctx.definite = false;
+  // its subtree goes unwalked
+  ctx.wrapped = true;
   const schemaConst = addConstant(ctx, schema);
   const runConst = addConstant(ctx, runtimeRun);
   const outVar = newVar(ctx);
@@ -664,7 +1003,7 @@ function generateOverwriteCheck(
   }
 
   // Hoist the transform function as a constant and apply it
-  const txConst = addConstant(ctx, tx);
+  const txConst = addUserConstant(ctx, tx);
   doc.write(`const ${newAccessor} = ${txConst}(${currentAccessor});`);
 }
 
@@ -964,6 +1303,7 @@ function generateCheck(
 ): string | null {
   const def = schema._zod.def;
   const type = def.type as SupportedSchemaType;
+  if ((schema._zod.run as { __originalRun?: unknown }).__originalRun) ctx.wrapped = true;
 
   // A coercing schema would compile to the bare type test and reject what it should convert; inside a union that reads as a rejected branch, so refuse at codegen.
   if ((def as { coerce?: boolean }).coerce) {
@@ -1059,7 +1399,7 @@ function generateCheck(
       typeAccessor = generateTupleCheck(doc, ctx, schema, accessor);
       break;
     case "union":
-      typeAccessor = generateUnionCheck(doc, ctx, schema, accessor);
+      typeAccessor = generateUnionCheck(doc, ctx, schema, accessor, buildsValue);
       break;
     case "intersection":
       typeAccessor = generateIntersectionCheck(doc, ctx, schema, accessor);
@@ -1123,8 +1463,8 @@ function generateStringCheck(
 }
 
 function generateNumberCheck(doc: Doc, schema: SomeType, accessor: string): string {
-  // Runtime z.number() rejects NaN and ±Infinity. Number.isFinite covers both.
-  doc.write(`if (typeof ${accessor} !== "number" || !Number.isFinite(${accessor})) return INVALID;`);
+  // Number.isFinite is false for NaN, ±Infinity and every non-number, all of which z.number() rejects
+  doc.write(`if (!Number.isFinite(${accessor})) return INVALID;`);
 
   // Mini factories like z.int(), z.int32(), z.uint32(), z.float32() bake a number_format check into the schema def itself (not into def.checks). Apply the same constraint here.
   const def = schema._zod.def as unknown as { check?: string; format?: string };
@@ -1135,7 +1475,7 @@ function generateNumberCheck(doc: Doc, schema: SomeType, accessor: string): stri
 }
 
 function generateBooleanCheck(doc: Doc, accessor: string): string {
-  doc.write(`if (typeof ${accessor} !== "boolean") return INVALID;`);
+  doc.write(`if (${accessor} !== true && ${accessor} !== false) return INVALID;`);
   return accessor;
 }
 
@@ -1196,10 +1536,7 @@ function generateObjectCheck(
 ): string | null {
   const def = schema._zod.def as unknown as { shape: Record<string, SomeType>; catchall?: SomeType };
 
-  // Check that input is a non-null, non-array object
-  doc.write(
-    `if (typeof ${accessor} !== "object" || ${accessor} === null || Array.isArray(${accessor})) return INVALID;`
-  );
+  doc.write(objectGuard(accessor));
 
   const shape = def.shape;
   const keys = Object.keys(shape);
@@ -1226,26 +1563,19 @@ function generateObjectCheck(
     const inputVar = newVar(ctx);
     doc.write(`const ${inputVar} = ${accessor}[${kx}];`);
 
-    if (propSchema._zod.optin !== undefined) {
-      // Any optin rung means the key may be omitted. The runtime runs the property anyway and ignores issues only when the key is genuinely absent, which is what makes exactOptional compositional.
+    if (propSchema._zod.optin !== undefined && propSchema._zod.optout === "optional") {
+      // an omittable key: the runtime runs it anyway and ignores its issues only when the key is absent
       const outputVar = newVar(ctx);
-      doc.write(`let ${outputVar} = (() => {`);
-      doc.indented((d) => {
-        const outputAccessor = compileChild(d, ctx, propSchema, inputVar);
-        d.write(`return ${outputAccessor};`);
+      doc.write(`let ${outputVar};`);
+      const start = doc.content.length;
+      const bails = trackBails(ctx, () => {
+        const outputAccessor = compileChild(doc, ctx, propSchema, inputVar, buildsValue);
+        doc.write(`${outputVar} = ${outputAccessor ?? "true"};`);
       });
-      doc.write(`})();`);
 
-      if (propSchema._zod.optout === "optional") {
-        doc.write(`if (${outputVar} === INVALID) {`);
-        doc.indented((d) => {
-          d.write(`if (${kx} in ${accessor}) return INVALID;`);
-          d.write(`${outputVar} = undefined;`);
-        });
-        doc.write(`}`);
-      } else {
-        doc.write(`if (${outputVar} === INVALID) return INVALID;`);
-      }
+      // the runtime ignores an absent key's issues, not a bail-out
+      if (!bails)
+        catchFailures(doc, start, outputVar, `if (${kx} in ${accessor}) return INVALID; ${outputVar} = undefined;`);
       propOutputs.set(key, outputVar);
     } else {
       if (requiresPresenceCheck(propSchema)) {
@@ -1343,6 +1673,11 @@ function generateObjectCheck(
   return outputVar;
 }
 
+// rejects all but a non-null, non-array object, as util.isObject does
+function objectGuard(accessor: string): string {
+  return `if (typeof ${accessor} !== "object" || ${accessor} === null || Array.isArray(${accessor})) return INVALID;`;
+}
+
 function generateOptionalCheck(
   doc: Doc,
   ctx: CompileContext,
@@ -1358,17 +1693,16 @@ function generateOptionalCheck(
   // Same question $ZodOptional asks: only the top rung of the optin ladder substitutes a value for an absent input, so only it is worth running on `undefined`. Every other rung leaves the value intact, which is the skip branch below.
   if (def.innerType._zod.optin === "defaulted") {
     const outputVar = newVar(ctx);
-    const branchVar = newVar(ctx);
     doc.write(`let ${outputVar};`);
     doc.write(`if (${accessor} === undefined) {`);
     doc.indented((d) => {
-      d.write(`const ${branchVar} = (() => {`);
-      d.indented((d2) => {
-        const innerOutput = generateCheck(d2, ctx, def.innerType, accessor);
-        d2.write(`return ${innerOutput};`);
+      const start = d.content.length;
+      const bails = trackBails(ctx, () => {
+        const innerOutput = generateCheck(d, ctx, def.innerType, accessor);
+        d.write(`${outputVar} = ${innerOutput};`);
       });
-      d.write(`})();`);
-      d.write(`if (${branchVar} !== INVALID) ${outputVar} = ${branchVar};`);
+      // a bail-out is not the failure the runtime turns into undefined
+      if (!bails) catchFailures(d, start, outputVar, `${outputVar} = undefined;`);
     });
     doc.write(`} else {`);
     doc.indented((d) => {
@@ -1551,6 +1885,12 @@ function generateNullableCheck(
   return outputVar;
 }
 
+function generateSizeGate(doc: Doc, schema: SomeType, size: string): void {
+  for (const [max, check] of util.sizeCaps(schema._zod.def.checks)) {
+    doc.write(`if (${size} > ${numericOperand(max, check._zod.def.check)}) return INVALID;`);
+  }
+}
+
 function generateArrayCheck(
   doc: Doc,
   ctx: CompileContext,
@@ -1560,6 +1900,7 @@ function generateArrayCheck(
 ): string | null {
   const def = schema._zod.def as unknown as { element: SomeType };
   doc.write(`if (!Array.isArray(${accessor})) return INVALID;`);
+  generateSizeGate(doc, schema, `${accessor}.length`);
 
   // Build a new array with validated/transformed elements.
   const outputVar = buildsValue ? newVar(ctx) : null;
@@ -1628,47 +1969,50 @@ function generateWrapperCheck(doc: Doc, ctx: CompileContext, schema: SomeType, a
   return generateCheck(doc, ctx, def.innerType, accessor);
 }
 
+/** An expression yielding one read of `def.defaultValue`. */
+function defaultValueExpr(ctx: CompileContext, def: { defaultValue?: unknown }): string | undefined {
+  // an accessor on schemas built through the classic/mini factories, a plain data property on ones rebuilt programmatically (deepPartial and friends)
+  const descriptor = Object.getOwnPropertyDescriptor(def, "defaultValue");
+  if (!descriptor) return undefined;
+  if ((descriptor.get as { [util.CONSTANT_DEFAULT]?: boolean } | undefined)?.[util.CONSTANT_DEFAULT]) {
+    const literal = primitiveLiteral(def.defaultValue);
+    if (literal !== undefined) return literal;
+  }
+  return `${addConstant(ctx, () => def.defaultValue)}()`;
+}
+
+/** Source for a primitive that evaluates to that exact value, `-0` included, or undefined for one with no literal form. */
+function primitiveLiteral(value: unknown): string | undefined {
+  if (typeof value === "string") return util.esc(value);
+  if (typeof value === "bigint") return `${value}n`;
+  return typeof value === "symbol" ? undefined : Object.is(value, -0) ? "-0" : `${value}`;
+}
+
 function generateDefaultCheck(doc: Doc, ctx: CompileContext, schema: SomeType, accessor: string): string {
   const def = schema._zod.def as unknown as { innerType: SomeType };
-
-  // `defaultValue` is an accessor on schemas built through the classic/mini
-  // factories and a plain data property on ones rebuilt programmatically
-  // (deepPartial and friends). Read it off the def either way — taking only
-  // `descriptor.get` silently dropped the default for the second kind, so
-  // `.default(v)` compiled to `undefined` instead of `v`.
-  const descriptor = Object.getOwnPropertyDescriptor(schema._zod.def, "defaultValue");
-  const defaultGetter = descriptor
-    ? () => (schema._zod.def as unknown as { defaultValue: unknown }).defaultValue
-    : undefined;
+  const defaultExpr = defaultValueExpr(ctx, schema._zod.def as { defaultValue?: unknown });
 
   // prefault differs from default: undefined-input is first replaced with the prefault value, then run through the inner schema.
   if (schema._zod.def.type === "prefault") {
-    if (!defaultGetter) {
+    if (defaultExpr === undefined) {
       return generateCheck(doc, ctx, def.innerType, accessor);
     }
-    const defaultFn = addConstant(ctx, defaultGetter);
     const inputVar = newVar(ctx);
-    doc.write(`let ${inputVar} = ${accessor};`);
-    doc.write(`if (${accessor} === undefined) ${inputVar} = ${defaultFn}();`);
+    doc.write(`const ${inputVar} = ${accessor} === undefined ? ${defaultExpr} : ${accessor};`);
     return generateCheck(doc, ctx, def.innerType, inputVar);
   }
 
   const outputVar = newVar(ctx);
 
   // Default allows undefined (replaces with default value), otherwise validates inner type
-  if (defaultGetter) {
-    const defaultFn = addConstant(ctx, defaultGetter);
-    const cloneFn = addConstant(ctx, util.shallowClone);
+  if (defaultExpr !== undefined) {
     doc.write(`let ${outputVar};`);
-    doc.write(`if (${accessor} === undefined) {`);
-    doc.indented((d) => {
-      // Shallow-clone the default so callers can mutate the result without affecting subsequent parses (#5855 — also covers Map/Set).
-      d.write(`${outputVar} = ${cloneFn}(${defaultFn}());`);
-    });
-    doc.write(`} else {`);
+    doc.write(`if (${accessor} === undefined) ${outputVar} = ${defaultExpr};`);
+    doc.write(`else {`);
     doc.indented((d) => {
       const innerOutput = generateCheck(d, ctx, def.innerType, accessor);
-      d.write(`${outputVar} = ${innerOutput} === undefined ? ${cloneFn}(${defaultFn}()) : ${innerOutput};`);
+      // a check can rewrite the value to undefined, which the runtime replaces too
+      d.write(`${outputVar} = ${innerOutput} === undefined ? ${defaultExpr} : ${innerOutput};`);
     });
     doc.write(`}`);
   } else {
@@ -1705,11 +2049,8 @@ function generateTupleCheck(doc: Doc, ctx: CompileContext, schema: SomeType, acc
   const optinStart = getTupleOptStart(items, "optin");
   const optoutStart = getTupleOptStart(items, "optout");
 
-  // Length bounds
-  if (rest) {
-    // With rest: minimum length is the last required input slot
-    doc.write(`if (${accessor}.length < ${optinStart}) return INVALID;`);
-  } else {
+  // Length bounds. With a rest element the runtime has none and runs every fixed item, so a missing slot fails at its item or not at all.
+  if (!rest) {
     // No rest: input must be in [optinStart, items.length]
     doc.write(`if (${accessor}.length < ${optinStart} || ${accessor}.length > ${items.length}) return INVALID;`);
   }
@@ -1739,16 +2080,15 @@ function generateTupleCheck(doc: Doc, ctx: CompileContext, schema: SomeType, acc
             return;
           }
           const elemVar = newVar(ctx);
-          const branchVar = newVar(ctx);
           d2.write(`const ${elemVar} = undefined;`);
-          d2.write(`const ${branchVar} = (() => {`);
-          d2.indented((d3) => {
-            const elemOutput = compileChild(d3, ctx, itemSchema, elemVar);
-            d3.write(`return ${elemOutput};`);
+          const start = d2.content.length;
+          const bails = trackBails(ctx, () => {
+            const elemOutput = compileChild(d2, ctx, itemSchema, elemVar);
+            d2.write(`if (${elemOutput} === undefined) ${outputVar}.length = ${i};`);
+            d2.write(`else ${outputVar}[${i}] = ${elemOutput};`);
           });
-          d2.write(`})();`);
-          d2.write(`if (${branchVar} === INVALID || ${branchVar} === undefined) ${outputVar}.length = ${i};`);
-          d2.write(`else ${outputVar}[${i}] = ${branchVar};`);
+          // a bail-out is not the failure an absent slot truncates on
+          if (!bails) catchFailures(d2, start, elemVar, `${outputVar}.length = ${i};`);
         });
         d.write(`}`);
       });
@@ -1786,7 +2126,13 @@ function getTupleOptStart(items: SomeType[], key: "optin" | "optout"): number {
   return 0;
 }
 
-function generateUnionCheck(doc: Doc, ctx: CompileContext, schema: SomeType, accessor: string): string {
+function generateUnionCheck(
+  doc: Doc,
+  ctx: CompileContext,
+  schema: SomeType,
+  accessor: string,
+  needsValue: boolean
+): string | null {
   const def = schema._zod.def as unknown as {
     options: SomeType[];
     inclusive?: boolean;
@@ -1800,7 +2146,8 @@ function generateUnionCheck(doc: Doc, ctx: CompileContext, schema: SomeType, acc
       doc,
       ctx,
       def as { options: SomeType[]; discriminator: string; unionFallback?: boolean },
-      accessor
+      accessor,
+      needsValue
     );
   }
 
@@ -1815,7 +2162,7 @@ function generateUnionCheck(doc: Doc, ctx: CompileContext, schema: SomeType, acc
   }
 
   if (options.length === 1) {
-    return generateCheck(doc, ctx, options[0]!, accessor);
+    return generateCheck(doc, ctx, options[0]!, accessor, needsValue);
   }
 
   // Check if all options are bare literals - use Set optimization. A literal option carrying checks (e.g. .refine) must take the general path or the Set would accept values its checks reject.
@@ -1829,37 +2176,34 @@ function generateUnionCheck(doc: Doc, ctx: CompileContext, schema: SomeType, acc
     return accessor;
   }
 
-  // General case: try each option until one succeeds Use IIFEs that return the output or INVALID
+  // General case: the first option to pass answers, and an earlier option's failure leaves its own block
   const outputVar = newVar(ctx);
-  doc.write(`let ${outputVar};`);
-
-  for (let i = 0; i < options.length; i++) {
-    const opt = options[i]!;
-
-    if (i === 0) {
-      doc.write(`${outputVar} = (() => {`);
-    } else {
-      doc.write(`if (${outputVar} === INVALID) ${outputVar} = (() => {`);
-    }
-
-    doc.indented((d) => {
-      // Generate check inside IIFE - returns INVALID on failure
-      const branchOutput = generateCheck(d, ctx, opt, accessor);
-      d.write(`return ${branchOutput};`);
-    });
-    doc.write(`})();`);
-  }
-
-  doc.write(`if (${outputVar} === INVALID) return INVALID;`);
-  return outputVar;
+  if (needsValue) doc.write(`let ${outputVar};`);
+  doc.write(`U${outputVar}: {`);
+  const last = options.length - 1;
+  doc.indented((d) =>
+    options.forEach((opt, i) => {
+      const start = d.content.length;
+      const bails = trackBails(ctx, () => {
+        const branchOutput = generateCheck(d, ctx, opt, accessor, needsValue);
+        if (needsValue) d.write(`${outputVar} = ${branchOutput};`);
+        if (i < last) d.write(`break U${outputVar};`);
+      });
+      // a bail-out leaves the function, so a later option can't answer for one the interpreter may accept
+      if (!bails && i < last) catchFailures(d, start, outputVar, "");
+    })
+  );
+  doc.write(`}`);
+  return needsValue ? outputVar : null;
 }
 
 function generateDiscriminatedUnionCheck(
   doc: Doc,
   ctx: CompileContext,
   def: { options: SomeType[]; discriminator: string; unionFallback?: boolean },
-  accessor: string
-): string {
+  accessor: string,
+  needsValue: boolean
+): string | null {
   if (def.unionFallback) {
     throw new ZodCompileUnsupportedError("discriminated union with unionFallback");
   }
@@ -1870,9 +2214,14 @@ function generateDiscriminatedUnionCheck(
   }
 
   const discVar = newVar(ctx);
-  const outputVar = newVar(ctx);
-  doc.write(`const ${discVar} = ${accessor}?.[${util.esc(def.discriminator)}];`);
-  doc.write(`let ${outputVar};`);
+  const outputVar = needsValue ? newVar(ctx) : null;
+  // the runtime rejects a non-object before it reads the discriminator
+  const guard = objectGuard(accessor);
+  doc.write(guard);
+  doc.write(`const ${discVar} = ${accessor}[${util.esc(def.discriminator)}];`);
+  if (outputVar) doc.write(`let ${outputVar};`);
+  // only a variable still holds the object checked above when an option checks it again
+  const recheck = /^\w+$/.test(accessor) ? `${"  ".repeat(doc.indent + 1)}${guard}` : undefined;
 
   let firstBranch = true;
   const claimed = new Set<util.Primitive>();
@@ -1894,8 +2243,10 @@ function generateDiscriminatedUnionCheck(
     const prefix = firstBranch ? "if" : "else if";
     doc.write(`${prefix} (${conditions.join(" || ")}) {`);
     doc.indented((d) => {
-      const branchOutput = generateCheck(d, ctx, option, accessor);
-      d.write(`${outputVar} = ${branchOutput};`);
+      const start = d.content.length;
+      const branchOutput = generateCheck(d, ctx, option, accessor, needsValue);
+      if (d.content[start] === recheck) d.content.splice(start, 1);
+      if (outputVar) d.write(`${outputVar} = ${branchOutput};`);
     });
     doc.write(`}`);
     firstBranch = false;
@@ -1924,8 +2275,9 @@ function literalEquality(ctx: CompileContext, accessor: string, value: unknown):
 
 function generateIntersectionCheck(doc: Doc, ctx: CompileContext, schema: SomeType, accessor: string): string {
   const def = schema._zod.def as unknown as { left: SomeType; right: SomeType };
-  // An unmergeable merge, and a child failing before the merge is even reached, both return INVALID for a case the interpreter answers with a throw.
+  // the interpreter drops a key issue only one side raises and throws on an unmergeable merge, so INVALID here can be a bail-out
   ctx.definite = false;
+  ctx.bails = true;
   const leftOutput = compileChild(doc, ctx, def.left, accessor);
   const rightOutput = compileChild(doc, ctx, def.right, accessor);
 
@@ -1973,7 +2325,14 @@ function generateRecordCheck(doc: Doc, ctx: CompileContext, schema: SomeType, ac
       const valueVar = newVar(ctx);
       doc.write(`const ${valueVar} = ${accessor}[${literalPropertyKey(ctx, inputKey)}];`);
       const valOutput = compileChild(doc, ctx, def.valueType, valueVar);
-      doc.write(`${outputVar}[${outKey}] = ${valOutput};`);
+      if (outKey === keyConst) {
+        doc.write(`${outputVar}[${outKey}] = ${valOutput};`);
+      } else {
+        // a transformed key can come out as __proto__, as the runtime skips it
+        const outKeyVar = newVar(ctx);
+        doc.write(`const ${outKeyVar} = ${addConstant(ctx, util.toPropertyKey)}(${outKey});`);
+        doc.write(`if (${outKeyVar} !== "__proto__") ${outputVar}[${outKeyVar}] = ${valOutput};`);
+      }
     }
 
     // `mode: "loose"` changes only what happens to unrecognized keys, so it belongs here rather than the per-present-key scan. Passing them through matches the runtime, which skips `__proto__`.
@@ -2008,6 +2367,7 @@ function generateRecordCheck(doc: Doc, ctx: CompileContext, schema: SomeType, ac
     // the key compiles in its own context, so carry its verdict out: a key schema that can answer INVALID undecidably makes this validator undecidable too
     const keyFn = compileFn(def.keyType);
     if (keyFn.definite === false) ctx.definite = false;
+    if (keyFn.bails) ctx.bails = true;
     const keyFast = addConstant(ctx, keyFn);
     const numericConst = addConstant(ctx, regexes.number);
     const outKeyVar = newVar(ctx);
@@ -2015,18 +2375,26 @@ function generateRecordCheck(doc: Doc, ctx: CompileContext, schema: SomeType, ac
     // the body runs once per string key and once per symbol key, since a key schema can accept symbols
     emitOwnKeys(doc, ctx, accessor, kVar, (d) => {
       d.write(`let ${outKeyVar} = ${keyFast}(${kVar});`);
-      // Numeric-string retry, mirroring the runtime: a key the schema rejects as a string is tried again as a number, so z.record(z.number(), …) matches the numeric keys JavaScript stringified on the way in.
-      d.write(
-        `if (${outKeyVar} === INVALID && typeof ${kVar} === "string" && ${numericConst}.test(${kVar})) ${outKeyVar} = ${keyFast}(Number(${kVar}));`
-      );
-      if (isLoose) {
-        // A loose record keeps a key its schema rejects, copying the value across unvalidated rather than failing the parse.
-        d.write(`if (${outKeyVar} === INVALID) { ${outputVar}[${kVar}] = ${accessor}[${kVar}]; continue; }`);
+      // the numeric retry and the loose pass-through both read INVALID as a miss, which a bail-out is not
+      if (!keyFn.bails) {
+        // Numeric-string retry, mirroring the runtime: a key the schema rejects as a string is tried again as a number, so z.record(z.number(), …) matches the numeric keys JavaScript stringified on the way in.
+        d.write(
+          `if (${outKeyVar} === INVALID && typeof ${kVar} === "string" && ${numericConst}.test(${kVar})) ${outKeyVar} = ${keyFast}(Number(${kVar}));`
+        );
+      }
+      if (isLoose && !keyFn.bails) {
+        // A loose record keeps a key its schema rejects, copying the value across unvalidated rather than failing the parse, except __proto__, which would replace the output prototype.
+        d.write(
+          `if (${outKeyVar} === INVALID) { if (${kVar} !== "__proto__") ${outputVar}[${kVar}] = ${accessor}[${kVar}]; continue; }`
+        );
       } else {
         d.write(`if (${outKeyVar} === INVALID) return INVALID;`);
       }
-      // The guard above tested the input key, but the schema can normalize an ordinary key into __proto__; re-check the one actually written under.
-      d.write(`if (${outKeyVar} === "__proto__") continue;`);
+      d.write(
+        `if (typeof ${outKeyVar} === "object" || typeof ${outKeyVar} === "function") ${outKeyVar} = ${addConstant(ctx, util.toPropertyKey)}(${outKeyVar});`
+      );
+      // never write an input __proto__, even renamed, nor a key normalized into __proto__
+      d.write(`if (${kVar} === "__proto__" || ${outKeyVar} === "__proto__") continue;`);
       // Read once: the raw expression would be evaluated again by the output write below, so an accessor could return an unvalidated second value.
       const valueVar = newVar(ctx);
       d.write(`const ${valueVar} = ${accessor}[${kVar}];`);
@@ -2043,6 +2411,7 @@ function generateRecordCheck(doc: Doc, ctx: CompileContext, schema: SomeType, ac
     accessor,
     kVar,
     (d) => {
+      d.write(`if (${kVar} === "__proto__") continue;`);
       d.write(`const ${valVar} = ${accessor}[${kVar}];`);
       const valOutput = compileChild(d, ctx, def.valueType, valVar);
       d.write(`${outputVar}[${kVar}] = ${valOutput};`);
@@ -2071,7 +2440,7 @@ function emitOwnKeys(
   doc.write(`for (let ${iVar} = 0; ${iVar} < ${keysVar}.length; ${iVar}++) {`);
   doc.indented((d) => {
     d.write(`const ${kVar} = ${keysVar}[${iVar}];`);
-    d.write(`if (${kVar} === "__proto__" || !${propIsEnumerableConst}.call(${accessor}, ${kVar})) continue;`);
+    d.write(`if (!${propIsEnumerableConst}.call(${accessor}, ${kVar})) continue;`);
     body(d);
   });
   doc.write(`}`);
@@ -2094,6 +2463,7 @@ function generateMapCheck(doc: Doc, ctx: CompileContext, schema: SomeType, acces
   const def = schema._zod.def as unknown as { keyType: SomeType; valueType: SomeType };
 
   doc.write(`if (!(${accessor} instanceof Map)) return INVALID;`);
+  generateSizeGate(doc, schema, `${accessor}.size`);
 
   const outputVar = newVar(ctx);
   const kVar = newVar(ctx);
@@ -2115,6 +2485,7 @@ function generateSetCheck(doc: Doc, ctx: CompileContext, schema: SomeType, acces
   const def = schema._zod.def as unknown as { valueType: SomeType };
 
   doc.write(`if (!(${accessor} instanceof Set)) return INVALID;`);
+  generateSizeGate(doc, schema, `${accessor}.size`);
 
   const outputVar = newVar(ctx);
   const valVar = newVar(ctx);
@@ -2139,12 +2510,10 @@ function generateFileCheck(doc: Doc, accessor: string): string {
 function generateTemplateLiteralCheck(doc: Doc, ctx: CompileContext, schema: SomeType, accessor: string): string {
   doc.write(`if (typeof ${accessor} !== "string") return INVALID;`);
 
-  // Template literal schemas have a pre-computed pattern in _zod.pattern
-  const pattern = (schema._zod as unknown as { pattern: RegExp }).pattern;
-  if (pattern) {
-    const patternConst = addConstant(ctx, pattern);
-    doc.write(`${patternConst}.lastIndex = 0;`);
-    doc.write(`if (!${patternConst}.test(${accessor})) return INVALID;`);
+  const matcher = (schema._zod as unknown as { matcher: RegExp }).matcher;
+  if (matcher) {
+    const matcherConst = addConstant(ctx, matcher);
+    doc.write(`if (!${matcherConst}.test(${accessor})) return INVALID;`);
   }
   return accessor;
 }
@@ -2152,6 +2521,7 @@ function generateTemplateLiteralCheck(doc: Doc, ctx: CompileContext, schema: Som
 function generateLazyCheck(doc: Doc, ctx: CompileContext, schema: SomeType, accessor: string): string {
   // For lazy schemas, we use a cached parser that falls back to runtime Zod parsing This handles recursive schemas correctly by avoiding infinite compilation loops
   const def = schema._zod.def as unknown as { getter: () => SomeType };
+  ctx.wrapped = true;
   const getterConst = addUserConstant(ctx, def.getter);
   const cacheConst = addConstant(ctx, { parser: null as ((input: unknown) => unknown) | null });
 
@@ -2240,10 +2610,10 @@ function generateCustomCheck(doc: Doc, ctx: CompileContext, schema: SomeType, ac
 
 // Runtime helper for a compiled `catch`: runs the inner schema once and returns its value when it succeeded. Anything else — a failure the catch would handle, or an async inner — returns INVALID so the interpreter takes over.
 function runtimeCatch(innerSchema: SomeType, catchValue: () => unknown, value: unknown): unknown {
-  const result = (innerSchema._zod.run as (p: ParsePayload, c: ParseContextInternal) => any)(
-    { value, issues: [] },
-    {} as ParseContextInternal
-  );
+  // the compiled inner already ran and failed, so a nested compiled wrapper skips its fast path
+  const result = (innerSchema._zod.run as (p: ParsePayload, c: ParseContextInternal) => any)({ value, issues: [] }, {
+    [FALLBACK_FLAG]: true,
+  } as ParseContextInternal);
   if (result && typeof (result as Promise<unknown>).then === "function") return INVALID;
   const r = result as { value: unknown; issues: any[] };
   if (r.issues.length === 0) return r.value;
@@ -2263,22 +2633,23 @@ function generateCatchCheck(doc: Doc, ctx: CompileContext, schema: SomeType, acc
   }
 
   const outputVar = newVar(ctx);
-  doc.write(`let ${outputVar} = (() => {`);
-  doc.indented((d) => {
-    const innerOut = compileChild(d, ctx, def.innerType, accessor);
-    d.write(`return ${innerOut};`);
-  });
-  doc.write(`})();`);
+  // runtimeCatch re-runs a rejected inner on the interpreter, so a bail-out never escapes it
+  const outerBails = ctx.bails;
+  doc.write(`let ${outputVar};`);
+  const start = doc.content.length;
+  const innerOut = compileChild(doc, ctx, def.innerType, accessor);
+  doc.write(`${outputVar} = ${innerOut};`);
+  ctx.bails = outerBails;
 
   const innerConst = addConstant(ctx, def.innerType);
   const catchConst = addUserConstant(ctx, def.catchValue);
   const catchHelperConst = addConstant(ctx, runtimeCatch);
-  doc.write(`if (${outputVar} === INVALID) {`);
-  doc.indented((d) => {
-    d.write(`${outputVar} = ${catchHelperConst}(${innerConst}, ${catchConst}, ${accessor});`);
-    d.write(`if (${outputVar} === INVALID) return INVALID;`);
-  });
-  doc.write(`}`);
+  catchFailures(
+    doc,
+    start,
+    outputVar,
+    `${outputVar} = ${catchHelperConst}(${innerConst}, ${catchConst}, ${accessor}); if (${outputVar} === INVALID) return INVALID;`
+  );
   return outputVar;
 }
 

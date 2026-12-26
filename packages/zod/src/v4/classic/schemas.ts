@@ -1,10 +1,11 @@
 import type { $ZodBigIntFormats } from "../core/checks.js";
 import * as core from "../core/index.js";
-import { util, type $ZodNumberFormats } from "../core/index.js";
+import type { $ZodNumberFormats } from "../core/index.js";
 import * as processors from "../core/json-schema-processors.js";
 import * as regexes from "../core/regexes.js";
 import type { StandardSchemaWithJSONProps } from "../core/standard-schema.js";
 import { createStandardJSONSchemaMethod, createToJSONSchemaMethod } from "../core/to-json-schema.js";
+import * as util from "../core/util.js";
 import en from "../locales/en.js";
 
 import * as checks from "./checks.js";
@@ -1101,7 +1102,27 @@ export function hash<Alg extends util.HashAlgorithm, Enc extends util.HashEncodi
 ): ZodCustomStringFormat<`${Alg}_${Enc}`> {
   const enc = params?.enc ?? "hex";
   const format = `${alg}_${enc}` as const;
-  const regex = core.regexes[format as keyof typeof core.regexes] as RegExp;
+  // listed rather than read as `regexes[format]`, which makes bundlers keep every regex in the module
+  const hashes: Record<string, RegExp> = {
+    md5_hex: regexes.md5_hex,
+    md5_base64: regexes.md5_base64,
+    md5_base64url: regexes.md5_base64url,
+    sha1_hex: regexes.sha1_hex,
+    sha1_base64: regexes.sha1_base64,
+    sha1_base64url: regexes.sha1_base64url,
+    sha256_hex: regexes.sha256_hex,
+    sha256_base64: regexes.sha256_base64,
+    sha256_base64url: regexes.sha256_base64url,
+    sha384_hex: regexes.sha384_hex,
+    sha384_base64: regexes.sha384_base64,
+    sha384_base64url: regexes.sha384_base64url,
+    sha512_hex: regexes.sha512_hex,
+    sha512_base64: regexes.sha512_base64,
+    sha512_base64url: regexes.sha512_base64url,
+  } satisfies Record<util.HashFormat, RegExp>;
+
+  // own keys only, so a format like `__proto__` stays unrecognized
+  const regex = Object.prototype.hasOwnProperty.call(hashes, format) ? hashes[format] : undefined;
   if (!regex) throw new Error(`Unrecognized hash format: ${format}`);
   return core._stringFormat(ZodCustomStringFormat, format, regex, params) as any;
 }
@@ -2275,14 +2296,17 @@ export const ZodTransform: core.$constructor<ZodTransform> = /*@__PURE__*/ core.
         }
       };
 
+      const start = payload.issues.length;
       const output = def.transform(payload.value, payload);
       if (output instanceof Promise) {
         return output.then((output) => {
           payload.value = output;
+          if (payload.issues.length !== start) util.ownPaths(payload.issues, start);
           return payload;
         });
       }
       payload.value = output;
+      if (payload.issues.length !== start) util.ownPaths(payload.issues, start);
       return payload;
     };
   }
@@ -2399,13 +2423,7 @@ export function _default<T extends core.SomeType>(
   innerType: T,
   defaultValue: util.NoUndefined<core.output<T>> | (() => util.NoUndefined<core.output<T>>)
 ): ZodDefault<T> {
-  return new ZodDefault({
-    type: "default",
-    innerType: innerType as any as core.$ZodType,
-    get defaultValue() {
-      return typeof defaultValue === "function" ? (defaultValue as Function)() : util.shallowClone(defaultValue);
-    },
-  }) as any;
+  return new ZodDefault(util.defaultDef("default", innerType, defaultValue)) as any;
 }
 
 // ZodPrefault
@@ -2429,13 +2447,7 @@ export function prefault<T extends core.SomeType>(
   innerType: T,
   defaultValue: core.input<T> | (() => core.input<T>)
 ): ZodPrefault<T> {
-  return new ZodPrefault({
-    type: "prefault",
-    innerType: innerType as any as core.$ZodType,
-    get defaultValue() {
-      return typeof defaultValue === "function" ? (defaultValue as Function)() : util.shallowClone(defaultValue);
-    },
-  }) as any;
+  return new ZodPrefault(util.defaultDef("prefault", innerType, defaultValue)) as any;
 }
 
 // ZodNonOptional
@@ -2514,7 +2526,7 @@ function _catch<T extends core.SomeType>(
   return new ZodCatch({
     type: "catch",
     innerType: innerType as any as core.$ZodType,
-    catchValue: (typeof catchValue === "function" ? catchValue : core.util.constantCatch(catchValue)) as (
+    catchValue: (typeof catchValue === "function" ? catchValue : util.constantCatch(catchValue)) as (
       ctx: core.$ZodCatchCtx
     ) => core.output<T>,
   }) as any;

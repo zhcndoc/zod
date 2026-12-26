@@ -28,6 +28,24 @@ const validateOpenAPI30Schema = async (zodJSONSchema: Record<string, unknown>): 
   return true;
 };
 
+// null under OpenAPI 3.0.3: `nullable` widens only an explicit `type`, every other keyword still applies
+const openAPI30AdmitsNull = (s: any, root: any): boolean => {
+  if (s.$ref)
+    return openAPI30AdmitsNull(
+      s.$ref
+        .split("/")
+        .slice(1)
+        .reduce((o: any, k: string) => o[k], root),
+      root
+    );
+  if (s.type !== undefined && !s.nullable) return false;
+  if (s.enum && !s.enum.includes(null)) return false;
+  if (s.allOf && !s.allOf.every((m: any) => openAPI30AdmitsNull(m, root))) return false;
+  if (s.anyOf && !s.anyOf.some((m: any) => openAPI30AdmitsNull(m, root))) return false;
+  if (s.oneOf && s.oneOf.filter((m: any) => openAPI30AdmitsNull(m, root)).length !== 1) return false;
+  return !(s.not && openAPI30AdmitsNull(s.not, root));
+};
+
 describe("toJSONSchema", () => {
   test("primitive types", () => {
     expect(z.toJSONSchema(z.string())).toMatchInlineSnapshot(`
@@ -593,6 +611,43 @@ describe("toJSONSchema", () => {
     `);
   });
 
+  test("includes, startsWith and endsWith emit only a pattern, not a format", () => {
+    expect(z.toJSONSchema(z.string().includes("x"))).toEqual({
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "string",
+      pattern: "x",
+    });
+    expect(z.toJSONSchema(z.string().startsWith("x"))).toEqual({
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "string",
+      pattern: "^x.*",
+    });
+    expect(z.toJSONSchema(z.string().endsWith("x"))).toEqual({
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "string",
+      pattern: ".*x$",
+    });
+
+    // a real format survives these checks in either chain order, on every target
+    for (const target of ["draft-2020-12", "draft-7", "openapi-3.0"] as const) {
+      for (const [format, base, sub] of [
+        ["uri", z.url(), z.string()],
+        ["email", z.email(), z.string()],
+      ] as const) {
+        for (const check of ["includes", "startsWith", "endsWith"] as const) {
+          expect(z.toJSONSchema(base[check]("x"), { target })).toMatchObject({ format });
+          expect(z.toJSONSchema(sub[check]("x")[format === "uri" ? "url" : "email"](), { target })).toMatchObject({
+            format,
+          });
+        }
+      }
+    }
+
+    // lowercase and uppercase still emit their own format
+    expect(z.toJSONSchema(z.string().lowercase())).toMatchObject({ format: "lowercase" });
+    expect(z.toJSONSchema(z.string().uppercase())).toMatchObject({ format: "uppercase" });
+  });
+
   test("includes with position emits a pattern matching runtime semantics", () => {
     // String.prototype.includes(sub, position) matches `sub` at `position` OR
     // LATER, so the JSON Schema pattern must allow >= position leading chars.
@@ -915,6 +970,53 @@ describe("toJSONSchema", () => {
         "type": "string",
       }
     `);
+  });
+
+  test("nullable openapi-3.0 enums and null literals admit null", () => {
+    const cases = {
+      enum: z.enum(["active", "banned"]).nullable(),
+      describedEnum: z.enum(["a"]).describe("d").nullable(),
+      literal: z.literal("a").nullable(),
+      literals: z.literal(["a", 1]).nullable(),
+      nullLiteral: z.literal(null),
+      nested: z.enum(["a"]).nullable().nullable(),
+      null: z.null().nullable(),
+    };
+    for (const [key, schema] of Object.entries(cases)) {
+      const json = z.toJSONSchema(schema, { target: "openapi-3.0" });
+      validateOpenAPI30Schema(json);
+      expect([key, openAPI30AdmitsNull(json, json)]).toEqual([key, true]);
+    }
+
+    // a nullable ref keeps the `allOf` + `nullable` shape client generators read as a nullable ref
+    const User = z.object({ name: z.string() }).meta({ id: "User" });
+    const Team = z.object({ manager: User.nullable(), status: z.enum(["active", "banned"]).nullable() });
+    expect(z.toJSONSchema(Team, { target: "openapi-3.0" }).properties).toMatchInlineSnapshot(`
+      {
+        "manager": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/User",
+            },
+          ],
+          "nullable": true,
+        },
+        "status": {
+          "enum": [
+            "active",
+            "banned",
+            null,
+          ],
+          "nullable": true,
+          "type": "string",
+        },
+      }
+    `);
+    expect(z.toJSONSchema(z.literal(null), { target: "openapi-3.0" })).toEqual({
+      type: "string",
+      nullable: true,
+      enum: [null],
+    });
   });
 
   test("union with null openapi-3.0", () => {
@@ -1788,16 +1890,57 @@ describe("toJSONSchema", () => {
     const schema = z.tuple([]);
 
     const draft2020 = z.toJSONSchema(schema, { target: "draft-2020-12" });
+    expect(draft2020).not.toHaveProperty("prefixItems");
     expect(draft2020.items).toBe(false);
     expect(draft2020.maxItems).toBe(0);
 
     const draft7 = z.toJSONSchema(schema, { target: "draft-7", io: "input" });
-    expect(draft7.additionalItems).toBe(false);
+    expect(draft7).not.toHaveProperty("items");
+    expect(draft7).not.toHaveProperty("additionalItems");
     expect(draft7.maxItems).toBe(0);
+
+    const draft4 = z.toJSONSchema(schema, { target: "draft-4" });
+    expect(draft4).not.toHaveProperty("items");
+    expect(draft4).not.toHaveProperty("additionalItems");
+    expect(draft4.maxItems).toBe(0);
 
     const openapi = z.toJSONSchema(schema, { target: "openapi-3.0" });
     validateOpenAPI30Schema(openapi);
+    expect(openapi.items).toEqual({});
     expect(openapi.maxItems).toBe(0);
+  });
+
+  test("empty tuple with rest applies its schema to every item", () => {
+    const schema = z.tuple([]).rest(z.boolean());
+
+    const draft2020 = z.toJSONSchema(schema, { target: "draft-2020-12" });
+    expect(draft2020).not.toHaveProperty("prefixItems");
+    expect(draft2020.items).toEqual({ type: "boolean" });
+
+    for (const target of ["draft-7", "draft-4"] as const) {
+      const result = z.toJSONSchema(schema, { target });
+      expect(result.items).toEqual({ type: "boolean" });
+      expect(result).not.toHaveProperty("additionalItems");
+    }
+
+    const openapi = z.toJSONSchema(schema, { target: "openapi-3.0" });
+    validateOpenAPI30Schema(openapi);
+    expect(openapi.items).toEqual({ type: "boolean" });
+  });
+
+  test("empty tuple with rest uses the emitted items path", () => {
+    const schema = z.tuple([]).rest(z.string());
+
+    for (const target of ["draft-2020-12", "draft-7", "draft-4", "openapi-3.0"] as const) {
+      const paths: string[] = [];
+      z.toJSONSchema(schema, {
+        target,
+        override: (ctx) => paths.push(ctx.path.join("/")),
+      });
+      expect(paths).toContain("items");
+      expect(paths).not.toContain("additionalItems");
+      expect(paths).not.toContain("items/0");
+    }
   });
 
   test("closed tuple length respects io direction with defaults", () => {

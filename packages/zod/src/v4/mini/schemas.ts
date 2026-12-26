@@ -588,7 +588,27 @@ export function hash<Alg extends util.HashAlgorithm, Enc extends util.HashEncodi
 ): ZodMiniCustomStringFormat<`${Alg}_${Enc}`> {
   const enc = params?.enc ?? "hex";
   const format = `${alg}_${enc}` as const;
-  const regex = core.regexes[format as keyof typeof core.regexes] as RegExp;
+  // listed rather than read as `regexes[format]`, which makes bundlers keep every regex in the module
+  const hashes: Record<string, RegExp> = {
+    md5_hex: regexes.md5_hex,
+    md5_base64: regexes.md5_base64,
+    md5_base64url: regexes.md5_base64url,
+    sha1_hex: regexes.sha1_hex,
+    sha1_base64: regexes.sha1_base64,
+    sha1_base64url: regexes.sha1_base64url,
+    sha256_hex: regexes.sha256_hex,
+    sha256_base64: regexes.sha256_base64,
+    sha256_base64url: regexes.sha256_base64url,
+    sha384_hex: regexes.sha384_hex,
+    sha384_base64: regexes.sha384_base64,
+    sha384_base64url: regexes.sha384_base64url,
+    sha512_hex: regexes.sha512_hex,
+    sha512_base64: regexes.sha512_base64,
+    sha512_base64url: regexes.sha512_base64url,
+  } satisfies Record<util.HashFormat, RegExp>;
+
+  // own keys only, so a format like `__proto__` stays unrecognized
+  const regex = Object.prototype.hasOwnProperty.call(hashes, format) ? hashes[format] : undefined;
   // check for unrecognized format
   if (!regex) throw new Error(`Unrecognized hash format: ${format}`);
   return core._stringFormat(ZodMiniCustomStringFormat, format, regex, params) as any;
@@ -1581,13 +1601,7 @@ export function _default<T extends SomeType>(
   innerType: T,
   defaultValue: util.NoUndefined<core.output<T>> | (() => util.NoUndefined<core.output<T>>)
 ): ZodMiniDefault<T> {
-  return new ZodMiniDefault({
-    type: "default",
-    innerType: innerType as any as core.$ZodType,
-    get defaultValue() {
-      return typeof defaultValue === "function" ? (defaultValue as Function)() : util.shallowClone(defaultValue);
-    },
-  }) as any;
+  return new ZodMiniDefault(util.defaultDef("default", innerType, defaultValue)) as any;
 }
 
 // ZodMiniPrefault
@@ -1607,13 +1621,7 @@ export function prefault<T extends SomeType>(
   innerType: T,
   defaultValue: core.input<T> | (() => core.input<T>)
 ): ZodMiniPrefault<T> {
-  return new ZodMiniPrefault({
-    type: "prefault",
-    innerType: innerType as any as core.$ZodType,
-    get defaultValue() {
-      return typeof defaultValue === "function" ? (defaultValue as Function)() : util.shallowClone(defaultValue);
-    },
-  }) as any;
+  return new ZodMiniPrefault(util.defaultDef("prefault", innerType, defaultValue)) as any;
 }
 
 // ZodMiniNonOptional
@@ -1681,7 +1689,7 @@ function _catch<T extends SomeType>(
   return new ZodMiniCatch({
     type: "catch",
     innerType: innerType as any as core.$ZodType,
-    catchValue: (typeof catchValue === "function" ? catchValue : core.util.constantCatch(catchValue)) as (
+    catchValue: (typeof catchValue === "function" ? catchValue : util.constantCatch(catchValue)) as (
       ctx: core.$ZodCatchCtx
     ) => core.output<T>,
   }) as any;

@@ -68,7 +68,7 @@ const setFormat = (agg: CheckAggregate, format: string): void => {
   if (format.includes("int")) agg.isInt = true;
 };
 
-type Contributor = (agg: CheckAggregate, def: any) => void;
+type Contributor = (agg: CheckAggregate, def: any, ch: checks.$ZodCheck) => void;
 const minContributor: Contributor = (agg, def) => narrowMin(agg, "minimum", def.minimum);
 const maxContributor: Contributor = (agg, def) => narrowMax(agg, "maximum", def.maximum);
 const formatContributor =
@@ -92,8 +92,9 @@ const contributors: Record<string, Contributor> = {
   min_size: minContributor,
   max_size: maxContributor,
   size_equals: (agg, def) => narrowBoth(agg, def.size),
-  string_format: (agg, def) => {
-    setFormat(agg, def.format);
+  string_format: (agg, def, ch) => {
+    // includes/starts_with/ends_with carry only a pattern
+    if ((ch._zod as any).traits.has("$ZodCheckStringFormat")) setFormat(agg, def.format);
     if (def.pattern) addPattern(agg, def.pattern);
     if (def.format === "base64" || def.format === "base64url") agg.contentEncoding = def.format;
     if (def.local || def.precision === -1) agg.laxFormat = true;
@@ -108,7 +109,7 @@ export function aggregateChecks<N extends Bound = Bound>(schema: schemas.$ZodTyp
   const list: checks.$ZodCheck[] = schema._zod.traits.has("$ZodCheck")
     ? [schema as unknown as checks.$ZodCheck, ...(def.checks ?? [])]
     : (def.checks ?? []);
-  for (const ch of list) contributors[ch._zod.def.check]?.(agg, ch._zod.def);
+  for (const ch of list) contributors[ch._zod.def.check]?.(agg, ch._zod.def, ch);
 
   // reconcile with the bag so third-party onattach contributions still land; first-party residue is never tighter than the fold, so merging it back is idempotent for one and additive for the other
   const bag = schema._zod.bag as Omit<CheckAggregate, "multipleOf"> & { multipleOf?: number };
@@ -319,6 +320,8 @@ export const literalProcessor: Processor<schemas.$ZodLiteral> = (schema, ctx, js
     // do nothing (an undefined literal was stripped)
   } else if (vals.length === 1) {
     const val = vals[0]!;
+    // OpenAPI 3.0 has no null type
+    if (val === null && ctx.target === "openapi-3.0") return nullProcessor(schema as any, ctx, json, params);
     json.type = val === null ? ("null" as const) : (typeof val as any);
     if (ctx.target === "draft-04" || ctx.target === "openapi-3.0") {
       json.enum = [val];
@@ -504,14 +507,17 @@ export const intersectionProcessor: Processor<schemas.$ZodIntersection> = (schem
     path: [...params.path, "allOf", 1],
   });
 
-  const isSimpleIntersection = (val: any) => "allOf" in val && Object.keys(val).length === 1;
+  // an operand flattens only into an intersection that reads key rejections the same way
+  const isSimpleIntersection = (val: any) =>
+    "allOf" in val && Object.keys(val).length === 1 && ctx.independent.has(val.allOf) === !!def.independent;
   const allOf = [
     ...(isSimpleIntersection(a) ? (a.allOf as any[]) : [a]),
     ...(isSimpleIntersection(b) ? (b.allOf as any[]) : [b]),
   ];
   json.allOf = allOf;
   // Recorded innermost first, so a nested intersection has already folded by the time this one is considered. The array is the handle rather than the schema, because a wrapper that inherits this schema shares the same array; `finalize` folds every object holding it. See `foldIntersection`.
-  ctx.intersections.push(allOf);
+  if (def.independent) ctx.independent.add(allOf);
+  else ctx.intersections.push(allOf);
 };
 
 export const tupleProcessor: Processor<schemas.$ZodTuple> = (schema, ctx, _json, params) => {
@@ -521,7 +527,9 @@ export const tupleProcessor: Processor<schemas.$ZodTuple> = (schema, ctx, _json,
 
   const prefixPath = ctx.target === "draft-2020-12" ? "prefixItems" : "items";
   const restPath =
-    ctx.target === "draft-2020-12" ? "items" : ctx.target === "openapi-3.0" ? "items" : "additionalItems";
+    ctx.target === "draft-2020-12" || ctx.target === "openapi-3.0" || def.items.length === 0
+      ? "items"
+      : "additionalItems";
 
   const prefixItems = def.items.map((x, i) =>
     processSchema(x, ctx as any, {
@@ -532,7 +540,11 @@ export const tupleProcessor: Processor<schemas.$ZodTuple> = (schema, ctx, _json,
   const rest = def.rest
     ? processSchema(def.rest, ctx as any, {
         ...params,
-        path: [...params.path, restPath, ...(ctx.target === "openapi-3.0" ? [def.items.length] : [])],
+        path: [
+          ...params.path,
+          restPath,
+          ...(ctx.target === "openapi-3.0" && def.items.length ? [def.items.length] : []),
+        ],
       })
     : null;
 
@@ -547,7 +559,7 @@ export const tupleProcessor: Processor<schemas.$ZodTuple> = (schema, ctx, _json,
   const isClosed = !def.rest;
 
   if (ctx.target === "draft-2020-12") {
-    json.prefixItems = prefixItems;
+    if (prefixItems.length) json.prefixItems = prefixItems;
     if (isClosed) {
       json.items = false;
     } else if (rest) {
@@ -556,21 +568,24 @@ export const tupleProcessor: Processor<schemas.$ZodTuple> = (schema, ctx, _json,
     if (minItems > 0) json.minItems = minItems;
     if (isClosed) json.maxItems = maxItems;
   } else if (ctx.target === "openapi-3.0") {
-    json.items = {
-      anyOf: prefixItems,
-    };
-
-    if (rest) {
-      json.items.anyOf!.push(rest);
+    if (prefixItems.length) {
+      json.items = { anyOf: prefixItems };
+      if (rest) json.items.anyOf!.push(rest);
+    } else {
+      json.items = rest ?? {};
     }
     if (minItems > 0) json.minItems = minItems;
     if (isClosed) json.maxItems = maxItems;
   } else {
-    json.items = prefixItems;
-    if (isClosed) {
-      json.additionalItems = false;
+    if (prefixItems.length) {
+      json.items = prefixItems;
+      if (isClosed) {
+        json.additionalItems = false;
+      } else if (rest) {
+        json.additionalItems = rest;
+      }
     } else if (rest) {
-      json.additionalItems = rest;
+      json.items = rest;
     }
     if (minItems > 0) json.minItems = minItems;
     if (isClosed) json.maxItems = maxItems;
@@ -722,11 +737,16 @@ export const nullableProcessor: Processor<schemas.$ZodNullable> = (schema, ctx, 
   const seen = ctx.seen.get(schema)!;
   if (ctx.target === "openapi-3.0") {
     seen.ref = def.innerType;
+    seen.inherit = openapiNullable;
     json.nullable = true;
   } else {
     json.anyOf = [inner, { type: "null" }];
   }
 };
+
+// `nullable` widens only `type`, so an `enum` has to list null itself
+const openapiNullable = (inner: JSONSchema.BaseSchema): JSONSchema.BaseSchema =>
+  inner.enum && !inner.enum.includes(null) ? { ...inner, enum: [...inner.enum, null] } : inner;
 
 export const nonoptionalProcessor: Processor<schemas.$ZodNonOptional> = (schema, ctx, _json, params) => {
   const def = schema._zod.def as schemas.$ZodNonOptionalDef;

@@ -1175,25 +1175,30 @@ export function _normalize(form?: "NFC" | "NFD" | "NFKC" | "NFKD" | (string & {}
   return _overwrite((input) => input.normalize(form));
 }
 
+// module-level, so every `.trim()` shares one function that `serialize()` can name
+const trimTx = (input: string): string => input.trim();
+const toLowerCaseTx = (input: string): string => input.toLowerCase();
+const toUpperCaseTx = (input: string): string => input.toUpperCase();
+
 // trim
 // @__NO_SIDE_EFFECTS__
 export function _trim(): checks.$ZodCheckOverwrite<string> {
-  return _overwrite((input) => input.trim());
+  return _overwrite(trimTx);
 }
 // toLowerCase
 // @__NO_SIDE_EFFECTS__
 export function _toLowerCase(): checks.$ZodCheckOverwrite<string> {
-  return _overwrite((input) => input.toLowerCase());
+  return _overwrite(toLowerCaseTx);
 }
 // toUpperCase
 // @__NO_SIDE_EFFECTS__
 export function _toUpperCase(): checks.$ZodCheckOverwrite<string> {
-  return _overwrite((input) => input.toUpperCase());
+  return _overwrite(toUpperCaseTx);
 }
 // slugify
 // @__NO_SIDE_EFFECTS__
 export function _slugify(): checks.$ZodCheckOverwrite<string> {
-  return _overwrite((input) => util.slugify(input));
+  return _overwrite(util.slugify);
 }
 
 ///////  collections   ///////
@@ -1520,13 +1525,7 @@ export function _default<T extends schemas.$ZodObject>(
   innerType: T,
   defaultValue: util.NoUndefined<core.output<T>> | (() => util.NoUndefined<core.output<T>>)
 ): schemas.$ZodDefault<T> {
-  return new Class({
-    type: "default",
-    innerType,
-    get defaultValue() {
-      return typeof defaultValue === "function" ? (defaultValue as Function)() : util.shallowClone(defaultValue);
-    },
-  }) as any;
+  return new Class(util.defaultDef("default", innerType, defaultValue)) as any;
 }
 
 // ZodNonOptional
@@ -1868,6 +1867,7 @@ export function _stringFormat<Format extends string>(
   };
   if (fnOrRegex instanceof RegExp) {
     def.pattern = fnOrRegex;
+    (def.fn as { [util.PATTERN_FN]?: RegExp })[util.PATTERN_FN] = fnOrRegex;
   }
 
   const inst = new Class(def);

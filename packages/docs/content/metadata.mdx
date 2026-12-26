@@ -1,12 +1,12 @@
 ---
 title: "元数据与注册表"
-description: "在 Zod 架构上附加和操作元数据"
+description: "为 Zod schema 附加和管理元数据"
 ---
 
 import { Tabs, Tab } from 'fumadocs-ui/components/tabs';
 import { Callout } from "fumadocs-ui/components/callout"
 
-{/* > Zod 4+ 提供了原生的 `.toJSONSchema()` 功能，利用注册表从 Zod 生成地道的 JSON Schema。有关详细信息，请参考 [JSON Schema 文档](/json-schema)。 */}
+{/* > Zod 4+ provides native `.toJSONSchema()` functionality that leverages registries to generate idiomatic JSON Schema from Zod. Refer to the [JSON Schema docs](/json-schema) page for more information. */}
 
 在文档、代码生成、AI 结构化输出、表单验证及其他用途中，为某些架构关联一些额外的*元数据*常常非常有用。
 
@@ -142,6 +142,7 @@ const emailSchema = z.email().meta({
 
 调用 `.meta()` 而不带参数将*获取*架构的元数据。
 
+
 ```ts
 emailSchema.meta();
 // => { id: "email_address", title: "电子邮件地址", ... }
@@ -165,6 +166,7 @@ B.meta(); // => undefined
 
 `.describe()` 方法是一个快捷方式，用于在 `z.globalRegistry` 中以只有 `description` 字段的方式注册架构。
 
+
 <Tabs groupId="lib" items={["Zod", "Zod Mini"]}>
 <Tab value="Zod">
 ```ts
@@ -186,10 +188,11 @@ emailSchema.meta({ description: "一个电子邮件地址" });
 
 你已经看过一个简单的自定义注册表示例：
 
+
 ```ts
 import * as z from "zod";
 
-const myRegistry = z.registry<{ description: string }>();
+const myRegistry = z.registry<{ description: string };>();
 ```
 
 下面我们来看一些更高级的用法。

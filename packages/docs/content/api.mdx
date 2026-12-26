@@ -43,8 +43,8 @@ const schema = z.coerce.string();
 
 schema.parse("tuna");    // => "tuna"
 schema.parse(42);        // => "42"
-schema.parse(true);       // => "true"
-schema.parse(null);       // => "null"
+schema.parse(true);      // => "true"
+schema.parse(null);      // => "null"
 ```
 
 这些强制转换模式的输入类型默认为 `unknown`。要指定更具体的输入类型，请传递泛型参数：
@@ -67,7 +67,7 @@ type BInput = z.input<typeof B>; // => number
   | `z.coerce.string()`      | `String(value)`            |
   | `z.coerce.number()`      | `Number(value)`            |
   | `z.coerce.boolean()`     | `Boolean(value)`           |
-  | `z.coerce.bigint()`      | `BigInt(value)`             |
+  | `z.coerce.bigint()`      | `BigInt(value)`            |
   | `z.coerce.date()`        | `new Date(value)`          |
 
   使用 `z.coerce.boolean()` 进行布尔强制转换可能不会像您预期的那样工作。任何[真值](https://developer.mozilla.org/en-US/docs/Glossary/Truthy)都被强制转换为 `true`，而任何[假值](https://developer.mozilla.org/en-US/docs/Glossary/Falsy)都被强制转换为 `false`。
@@ -1208,7 +1208,7 @@ Dog.parse({ name: "Yeller" }); // ✅
 ```
 </Tab>
 <Tab value="Zod Mini">
-```ts
+```ts z.object
 const Dog = z.object({
   name: z.string(),
   age: z.optional(z.number())
@@ -1278,7 +1278,7 @@ DogWithStrings.parse({ name: "Yeller", extraKey: 42 }); // ❌
 const DogWithStrings = z.catchall(
   z.object({
     name: z.string(),
-    age: z.number().optional(),
+    age: z.optional(z.number()),
   }),
   z.string()
 );
@@ -1413,9 +1413,9 @@ const Base = z.object({
   b: z.string()
 }).check(z.refine(user => user.a === user.b));
 
-// 扩展模式继承了 Base 的细化
+// Extended inherits the refinements of Base
 const Extended = z.safeExtend(Base, {
-  a: z.string().min(10)
+  a: z.string().check(z.minLength(10))
 });
 ```
 </Tab>
@@ -1436,6 +1436,7 @@ const Recipe = z.object({
 // { title: string; description?: string | undefined; ingredients: string[] }
 ```
 选择某些键：
+
 
 <Tabs groupId="lib" items={["Zod", "Zod Mini"]}>
 <Tab value="Zod">
@@ -1472,6 +1473,7 @@ const RecipeNoId = z.omit(Recipe, { id: true });
 ### `.partial()`
 
 为方便起见，Zod 提供了专门 API，使部分或所有属性变为可选，灵感来自 TypeScript 内置的 [`Partial`](https://www.typescriptlang.org/docs/handbook/utility-types.html#partialtype)。
+
 
 使所有字段可选：
 
@@ -1642,6 +1644,8 @@ result.subcategories[0] === result; // true
 ```
 </Tab>
 </Tabs>
+
+在 Zod Mini 中，对递归的 `z.union()` 同样需要注册记忆化函数，也可以改用 `z.discriminatedUnion()`。
 
 也可以表示*互相递归的类型*：
 
@@ -1953,6 +1957,7 @@ z.xor([name, version]).parse({ name: "zod", version: "4" });           // ❌ fa
 z.xor([name.strict(), version]).parse({ name: "zod", version: "4" });  // ✅ passes
 ```
 
+
 ## 带分辨字段的联合
 
 [带分辨字段的联合](https://www.typescriptlang.org/docs/handbook/2/narrowing.html#discriminated-unions) 是一种特殊联合，要求 a) 所有选项均为对象模式且 b) 共享特定键（“分辨字段”）。根据分辨字段的值，TypeScript 能精确缩小类型。
@@ -1974,6 +1979,7 @@ function handleResult(result: MyResult){
 可以用常规 `z.union()` 表示。但常规联合是*朴素*的—依序测试选项，返回首个成功。大联合时可能较慢。
 
 Zod 提供了 `z.discriminatedUnion()`，通过*分辨字段*提高解析效率。
+
 
 ```ts
 const MyResult = z.discriminatedUnion("status", [
@@ -2503,6 +2509,7 @@ result.error?.issues;
 </Tab>
 </Tabs>
 
+
 要将特定的精炼标记为*不可继续*，请使用`abort`参数。如果检查失败，验证将终止。
 
 <Tabs groupId="lib" items={["Zod", "Zod Mini"]}>
@@ -2564,6 +2571,7 @@ const passwordForm = z
 ```
 </Tab>
 </Tabs>
+
 
 这会将 `path` 设置为相关问题：
 
@@ -2717,11 +2725,11 @@ const schema = z
     anotherField: z.string(),
   })
   .check(z.refine((data) => data.password === data.confirmPassword, {
-    message: "密码不匹配",
+    message: "Passwords do not match",
     path: ["confirmPassword"],
 
     when(payload) { // [!code ++]
-      // `password` 或 `confirmPassword` 没有问题 // [!code ++]
+      // no issues with `password` or `confirmPassword` // [!code ++]
       return payload.issues.every((iss) => { // [!code ++]
         const firstPathEl = iss.path?.[0]; // [!code ++]
         return firstPathEl !== "password" && firstPathEl !== "confirmPassword"; // [!code ++]
@@ -2732,7 +2740,7 @@ const schema = z
 schema.parse({
   password: "asdf",
   confirmPassword: "asdf",
-  anotherField: 1234 // ❌ 此错误不会阻止密码检查运行
+  anotherField: 1234 // ❌ this error will prevent the password check from running
 });
 ```
 </Tab>
@@ -2909,7 +2917,7 @@ z.encode(stringToDate, new Date("2024-01-15")); // => "2024-01-15T00:00:00.000Z"
 const dateToString = z.invertCodec(stringToDate);
 
 z.decode(dateToString, new Date("2024-01-15")); // => string
-z.encode(dateToString, "2024-01-15T10:30:00.000Z"); // => Date
+z.encode(dateToString, "2024-01-15T00:00:00.000Z"); // => Date
 ```
 
 更多信息请参阅专门的 [Codecs](/codecs) 页面。该页面包含常用编解码器的实现，您可以直接复制/粘贴到项目中：
@@ -3041,6 +3049,7 @@ const coercedInt = z.transform((val, ctx) => {
 ```
 
 变换通常与[管道](#pipes)联合使用。此组合方便在执行初步验证后，将解析数据转换为另一形式。
+
 
 <Tabs groupId="lib" items={["Zod", "Zod Mini"]}>
 <Tab value="Zod">
@@ -3443,6 +3452,7 @@ const MyFunction = z.function({
 
 const computeTrimmedLength = MyFunction.implement((input) => input.trim.length);
 ```
+
 
 使用 `.implementAsync()` 方法创建一个异步函数。
 

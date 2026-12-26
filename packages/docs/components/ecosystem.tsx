@@ -102,6 +102,12 @@ const formIntegrations: ZodResource[] = [
     slug: "causaly/zod-validation-error",
   },
   {
+    name: "zod-i18n-map",
+    url: "https://github.com/aiji42/zod-i18n",
+    description: "使用 i18next 翻译 Zod 错误消息，支持按请求选择语言和翻译字段名。",
+    slug: "aiji42/zod-i18n",
+  },
+  {
     name: "svelte-jsonschema-form",
     url: "https://x0k.dev/svelte-jsonschema-form/validators/zod4/",
     description: "Svelte 5 library for creating forms based on JSON schema.",
@@ -270,6 +276,12 @@ const mockingLibraries: ZodResource[] = [
       "Random zod schema generator built for fuzz testing; includes generators for both valid and invalid data",
     slug: "traversable/schema",
   },
+  {
+    name: "Mimlet",
+    url: "https://jeffreynijs.github.io/mimlet/",
+    description: "面向 Zod 4 的类型化测试数据构建器，按 schema 生成输入，并使用 Zod 原生验证。",
+    slug: "JeffreyNijs/mimlet",
+  },
 ];
 
 const poweredByZodProjects: ZodResource[] = [
@@ -339,6 +351,12 @@ const poweredByZodProjects: ZodResource[] = [
     description: "Zod & TS-first approach to building Universal Expo + Next.js apps using schemas as single source of truth",
     slug: "FullProduct-dev/green-stack-starter-demo",
   },
+  {
+    name: "MongoZod",
+    url: "https://mongozod.dev",
+    description: "以 Zod schema 统一描述 MongoDB 数据，验证每次写入，为每次查询提供类型，并约束各端点的输入。",
+    slug: "tserdeiro/mongozod",
+  },
 ];
 
 const zodUtilities: ZodResource[] = [
@@ -407,6 +425,12 @@ const zodUtilities: ZodResource[] = [
     url: "https://shorn.dev",
     description: "Compact binary serialization that uses your Zod schema as the wire format. No IDL or codegen.",
     slug: "ChiChuRita/shorn",
+  },
+  {
+    name: "zod-india",
+    url: "https://github.com/Krrishkumar125/zod-india",
+    description: "提供 GSTIN、PAN、IFSC、UPI、Aadhaar 和 PIN 等印度标识符的 Zod schema，支持校验 GSTIN 和 Aadhaar 的校验位。",
+    slug: "Krrishkumar125/zod-india",
   },
 ];
 

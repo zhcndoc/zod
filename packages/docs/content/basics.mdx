@@ -139,6 +139,8 @@ Player.validate({ username: 42, xp: "100" });     // false
 
 对于包含异步 refinement 或 transform 的 schema，请使用 `.validateAsync()`。对于[已编译的 schema](/compile)，`.validate()` 会直接通过编译后的快速路径返回结果。
 
+`.validate()` 遇到第一个失败就停止，因此不收集问题。如果只需要判断大规模不可信输入是否有效，应使用该方法。`.safeParse()` 会报告输入中的所有问题，工作量随输入规模增长，例如百万个无效数组项会产生百万个问题。可先用 `.max()` 或请求体大小上限限制输入，或使用 `.validate()`。
+
 ## 推断类型
 
 Zod 会从你的 schema 定义中推断出静态类型。你可以使用 `z.infer<>` 工具提取该类型，并按需使用。

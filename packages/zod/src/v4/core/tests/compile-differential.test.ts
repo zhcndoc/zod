@@ -56,6 +56,14 @@ function assertIdentical(actual: unknown, expected: unknown, path: string): void
   }
 }
 
+// object nodes in walk order: the node itself when a second parse returned it too, null when rebuilt
+function references(x: unknown, y: unknown, out: unknown[] = []): unknown[] {
+  if (x === null || typeof x !== "object") return out;
+  out.push(x === y ? x : null);
+  if (x !== y) for (const k of Reflect.ownKeys(x)) references((x as any)[k], (y as any)?.[k], out);
+  return out;
+}
+
 function differential(schema: z.ZodType, inputs: unknown[], opts?: { fallbackOk?: boolean }) {
   const compiled = compile(schema);
   const fast = compileFn(schema);
@@ -91,6 +99,13 @@ function differential(schema: z.ZodType, inputs: unknown[], opts?: { fallbackOk?
         expect(fast(input) === INVALID, `fast path fell back on valid input ${describe(input)}`).toBe(false);
       }
       assertIdentical(b.data, a.data, "$");
+      const [a2, b2] = [schema.safeParse(input), compiled.safeParse(input)];
+      if (a2.success && b2.success) {
+        const [r, c] = [references(a.data, a2.data), references(b.data, b2.data)];
+        expect(c.length === r.length && c.every((x, i) => x === r[i]), `references differ for ${describe(input)}`).toBe(
+          true
+        );
+      }
     } else if (!a.success && !b.success) {
       expect(b.error.issues, `issues mismatch for input ${describe(input)}`).toEqual(a.error.issues);
     }
@@ -268,6 +283,60 @@ test("default applies after transform output", () => {
       .default("fallback"),
     ["hi", "missing", undefined, 1]
   );
+  // a check can rewrite the value to undefined too
+  differential(
+    z
+      .string()
+      .overwrite(() => undefined as never)
+      .default("fallback"),
+    ["hi", undefined]
+  );
+  differential(
+    z.object({
+      a: z
+        .string()
+        .superRefine((_, ctx) => {
+          ctx.value = undefined as never;
+        })
+        .default("d"),
+    }),
+    [{ a: "x" }]
+  );
+});
+
+test("default, prefault, catch and transform values keep the runtime's references", () => {
+  const shared = { n: 1 };
+  const obj = z.object({ n: z.number() });
+  differential(
+    z.object({
+      factory: obj.default(() => shared),
+      optionalFactory: obj.default(() => shared).optional(),
+      prefault: z.any().prefault(() => shared),
+      caught: obj.catch(shared),
+      transformed: z.string().transform(() => shared),
+      passed: z.unknown().optional(),
+      tuple: z.tuple([obj.default(() => shared)]),
+      union: z.union([z.number(), z.any().transform(() => shared)]),
+    }),
+    [
+      { transformed: "x", tuple: [], union: "x" },
+      { factory: { n: 2 }, caught: "bad", transformed: "x", passed: shared, tuple: [shared], union: 1 },
+    ]
+  );
+  // a constant is copied on every parse, except what shallowClone leaves alone
+  differential(
+    z.object({
+      obj: obj.default(shared),
+      arr: z.array(z.number()).default([1, 2]),
+      map: z.map(z.number(), z.number()).default(new Map([[1, 2]])),
+      set: z.set(z.number()).default(new Set([1])),
+      date: z.date().default(new Date(0)),
+      negZero: z.number().default(-0),
+      big: z.bigint().default(-1n),
+      sym: z.symbol().default(Symbol.for("d")),
+    }),
+    [{}]
+  );
 });
 
 test("readonly", () => {
@@ -294,6 +363,8 @@ test("tuple fixed", () => {
 
 test("tuple with rest", () => {
   differential(z.tuple([z.string()], z.number()), [["a"], ["a", 1, 2], ["a", "x"], [1]]);
+  // a rest element lifts the length minimum, so a missing slot that accepts undefined passes
+  differential(z.tuple([z.string(), z.any()], z.string()), [["ok"], [], ["ok", 1, "x"], [1]]);
 });
 
 test("tuple with trailing optional", () => {
@@ -459,6 +530,60 @@ test("intersection deep merge", () => {
     ),
     [{ nested: { a: "x", b: 1 } }, { nested: { a: "x" } }, { nested: { b: 1 } }, { nested: { a: "x", b: "bad" } }]
   );
+});
+
+test("an intersection's rejection is handed back, not read as a miss", () => {
+  // the interpreter drops a key issue only one side raises, so this strips extra keys rather than rejecting them
+  const stripped = () => z.intersection(z.strictObject({ id: z.string(), role: z.literal("user") }), z.object({}));
+  const extra = { id: "u", role: "user", isAdmin: true };
+  const union = z.union([stripped(), z.looseObject({ id: z.string() })]);
+  differential(union, [{ id: "u", role: "user" }, 1]);
+  differential(union, [extra, { id: "u" }], { fallbackOk: true });
+  differential(z.union([z.number(), stripped()]), [{ id: "u", role: "user" }]);
+  differential(
+    z.union([
+      z.intersection(z.strictObject({ b: z.number().transform(Math.floor) }), z.object({})),
+      z.looseObject({ b: z.number() }),
+    ]),
+    [{ b: 1.9, extra: 1 }],
+    { fallbackOk: true }
+  );
+  // unmergeable: the interpreter throws, so a later option must not answer
+  differential(
+    z.union([
+      z.intersection(z.object({ v: z.string().transform((s) => s.toUpperCase()) }), z.object({ v: z.string() })),
+      z.object({ v: z.string() }).transform(() => "later"),
+    ]),
+    [{ v: "hello" }, { v: 1 }]
+  );
+
+  const prefaulted = () =>
+    stripped()
+      .prefault(extra as never)
+      .optional();
+  differential(z.object({ p: prefaulted() }), [{}, { p: { id: "u", role: "user" } }], { fallbackOk: true });
+  differential(z.tuple([z.string(), prefaulted()]), [["x"], ["x", { id: "u", role: "user" }]], { fallbackOk: true });
+
+  const upper = z.intersection(
+    z.string(),
+    z.string().transform((s) => s.toUpperCase())
+  );
+  differential(z.looseRecord(upper, z.number()), [{ A: 1 }, { a: 1 }]);
+  const suffixed = z.intersection(
+    z.union([z.string(), z.number()]),
+    z.union([z.string().transform((s) => `${s}!`), z.number()])
+  );
+  differential(z.record(suffixed, z.number()), [{ 1: 1 }]);
+});
+
+test("unions of refine, transform and catch options keep compiling and keep their fast path", () => {
+  const schema = z.union([
+    z.string().refine((s) => s.length > 1),
+    z.number().transform((n) => n * 2),
+    z.boolean().catch(false),
+  ]);
+  expect(() => compile(schema, { strict: true })).not.toThrow();
+  differential(schema, ["ab", 2, true, "a", null]);
 });
 
 // --- string formats & checks ---
@@ -729,6 +854,21 @@ test("loose record with an enumerated key set", () => {
   ]);
 });
 
+test("a record key transformed into __proto__ is skipped", () => {
+  const data = JSON.parse('{"p":{"x":1},"q":2}');
+  differential(
+    z.record(
+      z.enum(["p", "q"]).transform((k) => (k === "p" ? "__proto__" : k)),
+      z.unknown()
+    ),
+    [data]
+  );
+  differential(
+    z.record(z.string().transform((k) => (k === "p" ? { toString: () => "__proto__" } : k)) as any, z.unknown()),
+    [data]
+  );
+});
+
 test("a catch callback is refused however it declares its arity", () => {
   // Function.length reports 0 for rest and defaulted parameters alike, so arity cannot separate a user callback from the thunk `.catch(value)` synthesises. Provenance can.
   const rest = z.catch(z.string().min(5), ((...a: any[]) => `e:${a[0].error.issues.length}`) as never);
@@ -773,6 +913,79 @@ test("a thenable predicate throws rather than rejecting", () => {
   differential(
     z.custom((v) => typeof v === "string"),
     ["x", 1, null, undefined]
+  );
+});
+
+test("a failing parse collects every issue in the runtime's order and paths", () => {
+  const Item = z.object({ id: z.number(), tags: z.array(z.string().min(2)), note: z.string().optional() });
+  const schema = z.object({
+    a: z.string(),
+    b: z.number(),
+    items: z.array(Item),
+    maybe: Item.nullable(),
+    opt: Item.optional(),
+    exact: z.object({ x: z.number() }).exactOptional(),
+    pair: z.tuple([z.string(), z.number()], z.boolean()),
+    either: z.union([z.string(), z.number()]),
+    any: z.any(),
+  });
+  differential(schema, [
+    {},
+    {
+      a: 1,
+      b: "x",
+      items: [{ id: "1", tags: ["ok", 1, "x"] }, { tags: [] }, null, { id: 2, tags: [], note: 5 }],
+      maybe: { id: 1, tags: [3] },
+      opt: { id: "x", tags: [] },
+      exact: { x: "y" },
+      // the runtime reports a rest element before the fixed items
+      pair: [1, "a", true, 0, false],
+      either: null,
+    },
+    {
+      a: "a",
+      b: 1,
+      items: [{ id: 1, tags: ["ok"] }],
+      maybe: null,
+      opt: undefined,
+      exact: undefined,
+      pair: ["a", 1],
+      either: 1,
+      any: 0,
+    },
+    { a: "a", b: 1, items: [], maybe: null, pair: ["a", 1], either: "x", any: undefined },
+  ]);
+  // a container with checks of its own, a catchall or strict keys goes to the runtime whole
+  differential(
+    z.object({
+      checked: z.array(z.number()).min(3),
+      refined: z.object({ n: z.number() }).refine((v) => v.n > 0),
+      strict: z.strictObject({ n: z.number() }),
+      loose: z.looseObject({ n: z.number() }),
+      tail: z.tuple([z.string(), z.number().optional()]),
+      record: z.record(z.string(), z.number()),
+      list: z.array(z.number()),
+    }),
+    [
+      {
+        checked: [1, "x"],
+        refined: { n: "x" },
+        strict: { n: "x", extra: 1 },
+        loose: { n: "x" },
+        tail: [1, "x"],
+        record: { a: "x" },
+        list: [1, "x"],
+      },
+      {
+        checked: [1, 2, 3],
+        refined: { n: -1 },
+        strict: { n: 1 },
+        loose: { n: 1, m: 2 },
+        tail: ["a"],
+        record: {},
+        list: [],
+      },
+    ]
   );
 });
 

@@ -6,6 +6,7 @@ import {
   ZodCompileAsyncError,
   ZodCompileUnsupportedError,
   compile,
+  compileCollector,
   compileFn,
   withParser,
 } from "../compile.js";
@@ -830,6 +831,18 @@ test("lazy recursive schemas are refused, and still parse through the runtime", 
   expect(() => nodeSchema.parse(cyclic)).not.toThrow();
 });
 
+test("compiling before a lazy's target is declared leaves the schema parsing", () => {
+  const parent = z.object({ child: z.lazy(() => child) });
+  const refused = compile(parent);
+  const child = z.object({ name: z.string() });
+
+  const input = { child: { name: "a" } };
+  expect(refused).toBe(parent);
+  expect(parent.parse(input)).toEqual(input);
+  // the refusal latches nothing, so compiling once the target exists gets the fast path
+  expect(compile(parent)).not.toBe(parent);
+});
+
 test("matches Zod: lazy", () => {
   const schema = z.lazy(() => z.string());
   expectMatch(schema, "hello");
@@ -1225,6 +1238,92 @@ test("fallback produces ZodError identical to the original schema", () => {
   }
 });
 
+test("a compiled catch runs its inner's callbacks at most twice", () => {
+  let runs = 0;
+  // under global compilation the inner carries its own compiled wrapper
+  const inner = z.object({
+    s: z.string().refine((v) => {
+      runs++;
+      return v !== "bad";
+    }),
+  });
+  expect(compile(z.object({ c: inner.catch({ s: "caught" }) })).parse({ c: { s: "bad" } })).toEqual({
+    c: { s: "caught" },
+  });
+  expect(runs).toBe(2);
+});
+
+test("a failing parse hands only the failing children to the runtime", () => {
+  const Item = z.object({ id: z.number(), name: z.string() });
+  const schema = z.object({ items: z.array(Item), tag: z.string() });
+  const input = { items: Array.from({ length: 50 }, (_, i) => ({ id: i, name: i === 20 ? 1 : "x" })), tag: 2 };
+  const paths = [["items", 20, "name"], ["tag"]];
+  const compiled = compile(schema);
+  expect(compiled.safeParse(input).error!.issues.map((i) => i.path)).toEqual(paths);
+  expect(() => compiled.parse(input)).toThrow(z.ZodError);
+  // an uncompiled parent reaches the collector through the clone's run
+  expect(
+    z
+      .object({ inner: compiled })
+      .safeParse({ inner: input })
+      .error!.issues.map((i) => i.path)
+  ).toEqual(paths.map((p) => ["inner", ...p]));
+  // params reach the runtime calls, and abortEarly keeps the runtime's own early stop
+  for (const params of [{ error: () => "custom" }, { abortEarly: true } as z.core.ParseContext<z.core.$ZodIssue>]) {
+    expect(compiled.safeParse(input, params).error!.issues).toEqual(schema.safeParse(input, params).error!.issues);
+  }
+  // nothing to walk past without an array, so the whole runtime takes the failure
+  expect(compileCollector(Item)).toBeUndefined();
+  // patching a run recurses through the global shim
+  if ((globalThis as any).__zodCompileStats !== undefined) return;
+  let runs = 0;
+  const run = Item._zod.run;
+  Item._zod.run = (p, c) => {
+    runs++;
+    return run(p, c);
+  };
+  compiled.safeParse(input);
+  Item._zod.run = run;
+  expect(runs).toBe(1);
+});
+
+test("a failing parse runs each callback at most twice", () => {
+  const runs: Record<string, number> = {};
+  const schema = z.array(
+    z.object({
+      s: z.string().refine((v) => {
+        runs[v] = (runs[v] ?? 0) + 1;
+        return v !== "bad";
+      }),
+    })
+  );
+  expect(compile(schema).safeParse([{ s: "a" }, { s: "bad" }, { s: "c" }]).success).toBe(false);
+  // the fast path stops at the failing element, then the runtime runs each element a callback sits in
+  expect(runs).toEqual({ a: 2, bad: 2, c: 1 });
+});
+
+test("a collected object checks each key's presence when the runtime does", () => {
+  // a later key's callback deletes an earlier key, after the runtime has merged it
+  const issues = (parse: (schema: z.ZodType, input: unknown) => z.core.$ZodIssue[]) => {
+    const input: Record<string, unknown> = { a: undefined, list: [1], n: 0 };
+    const transform = z.number().transform(() => {
+      delete input.a;
+      return 0;
+    });
+    return parse(z.object({ a: z.any(), list: z.array(z.string()), n: transform }), input);
+  };
+  expect(issues((s, i) => compile(s).safeParse(i).error!.issues)).toEqual(
+    issues((s, i) => s.safeParse(i).error!.issues)
+  );
+});
+
+test("a collected parse whose failures the runtime accepts succeeds", () => {
+  // the compiled intersection rejects a key only one side owns, which the runtime reconciles
+  const both = z.intersection(z.strictObject({ a: z.string() }), z.object({ b: z.string() }));
+  const input = [{ a: "a", b: "b" }];
+  expect(compile(z.array(both)).parse(input)).toEqual(input);
+});
+
 test("fallback preserves instanceof class name in error message", () => {
   class User {}
   const schema = z.instanceof(User);
@@ -1565,8 +1664,16 @@ test("record key schemas compile: formats, checks, numbers, transforms", () => {
     for (const input of inputs) expectMatch(schema, input);
   }
 
-  // Own __proto__ is skipped rather than validated, matching the runtime.
-  expectMatch(z.record(z.email(), z.number()), JSON.parse('{"__proto__":{"p":1},"a@b.com":1}'));
+  // an own __proto__ must satisfy the key schema but is never written, matching the runtime
+  const proto = JSON.parse('{"__proto__":{"p":1},"a@b.com":1}');
+  for (const schema of [
+    z.record(z.email(), z.number()),
+    z.record(z.string().min(2), z.number()),
+    z.looseRecord(z.email(), z.number()),
+  ]) {
+    expectMatch(schema, proto);
+  }
+  expect(Object.getPrototypeOf(compile(z.looseRecord(z.email(), z.number())).parse(proto))).toBe(Object.prototype);
 
   // Coercion is modelled nowhere, so a coercing key schema is refused outright rather than compiled to the bare type test it would otherwise become.
   expect(() => compile(z.record(z.coerce.string(), z.number()), { strict: true })).toThrow(ZodCompileUnsupportedError);
@@ -1878,10 +1985,9 @@ test("runtime validate preserves contexts, getters, errors, and regex state", ()
     expect(z.validate(customError, "invalid")).toBe(false);
     expect(errorReads).toBe(0);
     const result = customError.safeParse("invalid");
-    expect(errorReads).toBe(0);
-    if (result.success) expect.unreachable();
-    expect(result.error.issues[0]?.message).toBe("custom");
     expect(errorReads).toBeGreaterThan(0);
+    if (result.success) expect.unreachable();
+    expect(result.issues[0]?.message).toBe("custom");
 
     const pattern = /^a$/g;
     const cloned = source.clone({ ...source._zod.def, pattern });
